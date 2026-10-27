@@ -1,0 +1,115 @@
+$ink: #11181b;
+$surface: #162023;
+$paper: #e7e4d9;
+$muted: #8a9b9c;
+$mint: #a7d8bb;
+$copper: #d7aa83;
+$line: #2c3c3f;
+
+* {
+    scrollbar-color: #425a50;
+    scrollbar-color-hover: $mint;
+    scrollbar-color-active: $mint;
+    scrollbar-background: $surface;
+    scrollbar-background-hover: $surface;
+    scrollbar-background-active: $surface;
+    scrollbar-corner-color: $ink;
+}
+Screen {
+    background: $ink;
+    color: $paper;
+}
+AirouteApp { background: $ink; }
+#masthead {
+    height: 5;
+    padding: 1 3 0 3;
+    border-bottom: solid $line;
+}
+#identity { width: 1fr; height: 3; }
+#wordmark { height: 1; }
+#tagline { height: 1; color: $muted; margin-top: 1; }
+#project-label { width: auto; max-width: 35%; content-align: right top; color: $muted; padding-top: 1; }
+#scan-summary { height: 3; padding: 1 3; }
+#workbench { height: 1fr; }
+#route-nav { width: 31%; min-width: 24; max-width: 44; border-right: solid $line; padding: 0 1 0 2; }
+#routes-title { height: 1; color: $muted; margin-bottom: 1; }
+#route-search { height: 3; margin: 0 0 1 0; }
+#route-table { height: 1fr; background: $ink; scrollbar-size: 1 1; }
+#route-table > .datatable--cursor { background: #293c36; color: $paper; text-style: bold; }
+#route-table > .datatable--hover { background: $surface; }
+#route-hint { height: 2; color: $muted; padding-top: 1; }
+#inspector { width: 1fr; padding: 0 2; }
+#route-heading { height: 3; }
+TabbedContent { height: 1fr; }
+ContentSwitcher { height: 1fr; }
+TabPane { padding: 1 0 0 0; }
+Tabs { background: $ink; }
+Tab { background: $ink; color: $muted; padding: 0 1; }
+Tab.-active { color: $mint; text-style: bold; }
+Underline > .underline--bar { color: $mint; background: $mint; }
+Underline { background: $line; }
+VerticalScroll { background: $ink; }
+#overview-content, #trace-content, #source-content, #findings-content { height: auto; }
+#status-line { height: 1; background: $surface; color: $muted; padding: 0 2; }
+Footer { height: 1; background: $ink; color: $muted; }
+FooterKey { background: $ink; }
+FooterKey > .footer-key--key { background: $ink; color: $mint; }
+FooterKey > .footer-key--description { background: $ink; color: $muted; }
+Input {
+    background: $surface;
+    color: $paper;
+    border: tall $line;
+    padding: 0 1;
+    height: 3;
+}
+Input:focus { border: tall $mint; }
+TextArea { background: $ink; color: $paper; border: none; }
+TextArea:focus { border: tall $line; }
+Button { background: $surface; color: $paper; border: none; height: 3; min-width: 12; padding: 0 2; margin-right: 1; }
+Button:hover { background: #2d3c3e; }
+Button:focus { text-style: bold; border: tall $mint; }
+Button.-primary { background: $mint; color: $ink; }
+Button.-warning { background: $copper; color: $ink; }
+Button:disabled { opacity: 100%; background: #263033; color: #8a9697; }
+Select { height: 3; }
+SelectCurrent { background: $surface; border: tall $line; }
+Checkbox { background: $ink; border: none; color: $paper; margin: 1 0; padding: 0; }
+Checkbox > .toggle--button { color: $mint; background: $surface; }
+Checkbox.-on > .toggle--button { color: $mint; }
+ModalScreen { background: #000000 65%; align: center middle; }
+.dialog { background: $ink; border: solid $line; padding: 1 2; width: 88%; max-width: 116; height: 88%; }
+.dialog-title { color: $paper; text-style: bold; height: 2; }
+.muted { color: $muted; height: auto; margin-bottom: 1; }
+.error-line { color: #e89e91; height: auto; max-height: 3; margin-top: 1; }
+.dialog-actions { height: 3; align-horizontal: right; margin-top: 1; }
+.dialog-body { height: 1fr; margin: 1 0; }
+.help-dialog { max-width: 78; max-height: 37; }
+.recipe-dialog { width: 94%; max-width: 142; height: 94%; }
+#recipe-editor { height: 1fr; border: tall $line; }
+.model-dialog { width: 92%; height: 90%; }
+.catalog-toolbar { height: 3; margin: 1 0; }
+#model-search { width: 1fr; margin-right: 1; }
+#model-table { height: 1fr; }
+#model-info { max-height: 3; margin-top: 1; }
+.config-dialog { max-width: 91; height: 90%; max-height: 36; }
+.config-fields { height: 1fr; }
+.field-label { height: 1; margin: 1 0 0 0; color: $muted; }
+.field-row { height: 5; }
+.field-row > Vertical { width: 1fr; padding-right: 1; }
+.model-field { height: 3; }
+#run-model { width: 1fr; margin-right: 1; }
+#run-browse { min-width: 9; }
+.results-dialog { height: 94%; width: 94%; max-width: 134; }
+#result-metrics { height: auto; padding: 0 1; }
+#result-warnings { height: auto; margin: 1; }
+#requests-table { height: 45%; min-height: 6; }
+#request-detail { height: 1fr; margin-top: 1; }
+#result-close { margin-top: 1; }
+.progress-dialog { max-width: 95; height: 65%; }
+#run-log { height: 1fr; background: $ink; border: none; margin-bottom: 1; }
+#history-table { height: 1fr; margin: 1 0; }
+DataTable { background: $ink; color: $paper; }
+DataTable > .datatable--header { background: $surface; color: $muted; text-style: none; }
+DataTable > .datatable--cursor { background: #293c36; color: $paper; }
+DataTable > .datatable--hover { background: $surface; }
+Toast { background: $surface; color: $paper; border: solid $line; }
