@@ -13,7 +13,9 @@ import pathspec
 
 from airoute._source import (
     TOKEN,
+    UNICODE_KEY_COLLISION,
     is_dynamic,
+    normalize_unicode,
     placeholder,
     prompt_parts,
     redact,
@@ -22,7 +24,7 @@ from airoute._source import (
 )
 from airoute.models import CallSite, Route, RouteEdge, ScanResult, SourceRef
 
-CACHE_VERSION = 7
+CACHE_VERSION = 9
 SOURCE_EXTENSIONS = {".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 IGNORE_DIRS = {
     ".git",
@@ -272,6 +274,11 @@ def _build_routes(parsed: dict[str, dict[str, Any]]) -> list[Route]:
                     )
                     serialized = json.dumps(request, ensure_ascii=False)
                     event_unresolved = []
+                    if UNICODE_KEY_COLLISION in serialized:
+                        event_unresolved.append(
+                            "Unicode key collision after lossy surrogate escaping; "
+                            "review the source and bind the affected value before replay."
+                        )
                     if "__dynamic_payload__" in request:
                         event_unresolved.append(
                             "HTTP request payload is assembled dynamically; bind its complete body before replay."
@@ -476,6 +483,14 @@ def scan_project(path: Path | str, *, use_cache: bool = True) -> ScanResult:
                     from airoute._javascript_scan import parse_javascript
 
                     result = parse_javascript(source_path, root, source)
+            # Normalize every parsed field, including JSON values and object keys,
+            # before cache writes, route IDs, and Pydantic serialization.
+            result, unpaired = normalize_unicode(result)
+            if unpaired:
+                result.setdefault("parse_warnings", []).append(
+                    f"Unpaired surrogate code units in {relative} are shown as literal "
+                    r"\uXXXX escapes; reconstructed values need fixture review."
+                )
             result = redact(result)
             parsed[relative] = result
             language_counts[result["language"]] = language_counts.get(result["language"], 0) + 1

@@ -12,6 +12,53 @@ SECRET = re.compile(
 )
 
 
+SURROGATE_PAIR = re.compile(r"[\ud800-\udbff][\udc00-\udfff]")
+SURROGATE = re.compile(r"[\ud800-\udfff]")
+UNICODE_KEY_COLLISION = "{{input.unicode_key_collision}}"
+
+
+def combine_surrogate_pairs(value: str) -> str:
+    """Combine valid UTF-16 pairs without changing lone code units."""
+    return SURROGATE_PAIR.sub(
+        lambda match: chr(
+            0x10000
+            + ((ord(match[0][0]) - 0xD800) << 10)
+            + ord(match[0][1]) - 0xDC00
+        ),
+        value,
+    )
+
+
+def normalize_unicode(value: Any) -> tuple[Any, bool]:
+    """Combine UTF-16 pairs and visibly escape unpaired units in parsed data."""
+    unpaired = False
+
+    def visit(item: Any) -> Any:
+        nonlocal unpaired
+        if isinstance(item, str):
+            item = combine_surrogate_pairs(item)
+            if SURROGATE.search(item):
+                unpaired = True
+                item = SURROGATE.sub(lambda match: f"\\u{ord(match[0]):04x}", item)
+            return item
+        if isinstance(item, list):
+            return [visit(child) for child in item]
+        if isinstance(item, dict):
+            result = {}
+            for key, child in item.items():
+                normalized_key = visit(key)
+                normalized_child = visit(child)
+                # Distinct keys can become identical after lossy escaping.
+                # Keep the visible key, but never guess which value to replay.
+                result[normalized_key] = (
+                    UNICODE_KEY_COLLISION if normalized_key in result else normalized_child
+                )
+            return result
+        return item
+
+    return visit(value), unpaired
+
+
 def stable_id(*values: Any, prefix: str = "call") -> str:
     digest = hashlib.sha256("|".join(map(str, values)).encode()).hexdigest()[:10]
     return f"{prefix}_{digest}"

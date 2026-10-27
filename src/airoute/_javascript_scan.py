@@ -2,12 +2,55 @@
 
 from __future__ import annotations
 
-import ast
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-from airoute._source import is_dynamic, placeholder, redact, sink_kind, stable_id
+from airoute._source import (
+    combine_surrogate_pairs,
+    is_dynamic,
+    placeholder,
+    redact,
+    sink_kind,
+    stable_id,
+)
+
+
+JS_ESCAPE = re.compile(
+    r"\\(?:u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}"
+    r"|[0-3][0-7]{0,2}|[4-7][0-7]?|\r\n|[\s\S])"
+)
+
+
+def _decode_string(value: str) -> str:
+    """Decode JS string/template contents without Python literal semantics."""
+
+    def replace(match: re.Match[str]) -> str:
+        escape = match[0][1:]
+        if escape.startswith(("u", "x")) and len(escape) > 1:
+            digits = escape[1:].removeprefix("{").removesuffix("}")
+            codepoint = int(digits, 16)
+            return chr(codepoint) if codepoint <= 0x10FFFF else match[0]
+        if escape[0] in "01234567":
+            return chr(int(escape, 8))
+        return {
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "b": "\b",
+            "f": "\f",
+            "v": "\v",
+            "\n": "",
+            "\r": "",
+            "\r\n": "",
+            "\u2028": "",
+            "\u2029": "",
+        }.get(escape, escape)
+
+    # JS key equality uses UTF-16 semantics. Combine pairs before object
+    # insertion so duplicate keys retain the last source value.
+    return combine_surrogate_pairs(JS_ESCAPE.sub(replace, value))
 
 
 def parse_javascript(path: Path, root: Path, source: str) -> dict[str, Any]:
@@ -32,10 +75,7 @@ def parse_javascript(path: Path, root: Path, source: str) -> dict[str, Any]:
         return raw[node.start_byte : node.end_byte].decode("utf-8") if node else ""
 
     def unquote(value: str) -> str:
-        try:
-            return ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            return value[1:-1]
+        return _decode_string(value[1:-1])
 
     for statement in tree.root_node.named_children:
         if statement.type != "import_statement":
@@ -136,12 +176,7 @@ def parse_javascript(path: Path, root: Path, source: str) -> dict[str, Any]:
                     if child.type == "template_substitution":
                         pieces.append(str(self.expr(child.named_children[0])))
                     else:
-                        pieces.append(
-                            text(child)
-                            .replace("\\n", "\n")
-                            .replace("\\t", "\t")
-                            .replace("\\`", "`")
-                        )
+                        pieces.append(_decode_string(text(child)))
                 return redact("".join(pieces)[:200_000])
             if kind == "binary_expression":
                 left = self.expr(node.child_by_field_name("left"))

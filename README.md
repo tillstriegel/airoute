@@ -123,6 +123,10 @@ Self-contained HTML, Markdown and JSON reports combine prioritized findings, rou
 
 Add `.airoute/` to the audited project's ignore file if you do not want to version local records. Records may contain prompts, fixtures and model outputs. Obvious credential literals are redacted; this is not a general personal-data classifier.
 
+Scan records preserve Unicode text and combine UTF-16 surrogate pairs into Unicode characters. Unpaired surrogate code units are shown as visible `\uXXXX` text so caches, saved scans and reports remain valid UTF-8. A scan warning identifies each affected file; reconstructed values need fixture review because this representation is lossy.
+
+If lossy escaping makes distinct object keys identical, the affected value becomes a fixture placeholder. The call and recipe remain unresolved until the collision is reviewed and the value is supplied.
+
 ## Limits of this release
 
 - Static tracing supports specific syntax and SDK patterns. Reflection, generated code, plugin dispatch, dynamic imports and arbitrary transformations can remain unresolved.

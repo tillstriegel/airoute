@@ -1,6 +1,10 @@
+import json
 from pathlib import Path
 
+import pytest
+
 from airoute.scanner import scan_project
+from airoute.storage import ProjectStore
 
 
 def write(root: Path, path: str, text: str) -> Path:
@@ -307,3 +311,176 @@ class Adapter:
     from airoute.planner import build_recipe
 
     assert build_recipe(route, scan).unresolved
+
+
+@pytest.mark.parametrize("suffix", ["js", "ts", "tsx"])
+@pytest.mark.parametrize(
+    "literal,expected,lossy",
+    [
+        (r'"Café \ud83d\ude00 😀"', "Café 😀 😀", False),
+        (r"'Café \ud83d\ude00 😀'", "Café 😀 😀", False),
+        (r'`Café \ud83d\ude00 😀`', "Café 😀 😀", False),
+        (r'`Café ${"ok"} \u{1F600}`', "Café ok 😀", False),
+        (r'"\ud83d orphan \ude00"', r"\ud83d orphan \ude00", True),
+        (r'`\ud83d orphan \ude00`', r"\ud83d orphan \ude00", True),
+        (r'"\\ud83d\\ude00"', r"\ud83d\ude00", False),
+        (r'"\u{1F600} \xE9"', "😀 é", False),
+        (r'"\ud83d" + "\ude00"', "😀", False),
+        (r'`\\ud83d\\ude00`', r"\ud83d\ude00", False),
+        (r'"line\n\t\"quoted\" \\ path \141"', 'line\n\t"quoted" \\ path a', False),
+    ],
+)
+def test_javascript_unicode_survives_scan_cache_and_state(tmp_path, suffix, literal, expected, lossy):
+    write(
+        tmp_path,
+        f"app.{suffix}",
+        'throw new Error("The audited app must never execute");\n'
+        f"const prompt = {literal};\n"
+        "export function ask() { return client.chat.completions.create({"
+        'model: "m/test", messages: [{role: "user", content: prompt}], max_tokens: 10}); }',
+    )
+    cold = scan_project(tmp_path)
+    warm = scan_project(tmp_path)
+    uncached = scan_project(tmp_path, use_cache=False)
+    assert cold.files_cached == 0
+    assert warm.files_cached == 1
+    assert cold.routes == warm.routes == uncached.routes
+    assert cold.warnings == warm.warnings == uncached.warnings
+    for scan in (cold, warm, uncached):
+        assert scan.files_scanned == 1
+        assert len(scan.routes) == 1
+        call = scan.routes[0].calls[0]
+        assert call.request["messages"][0]["content"] == expected
+        assert call.prompts[0].template == expected
+        assert bool(scan.warnings) == lossy
+        if lossy:
+            assert "Unpaired surrogate" in scan.warnings[0]
+        store = ProjectStore(tmp_path)
+        store.save_scan(scan)
+        assert store.load_scan() == scan
+    cache = json.loads((tmp_path / ".airoute/cache.json").read_text(encoding="utf-8"))
+    assert cache["files"][f"app.{suffix}"]["data"]["globals"]["prompt"] == expected
+
+
+def test_python_escaped_surrogates_and_json_keys_are_safe(tmp_path):
+    write(
+        tmp_path,
+        "app.py",
+        r'''
+def ask():
+    return client.chat.completions.create(model="m/test", messages=[{"role": "user", "content": "Café 😀 \ud83d"}], metadata={"\ude00": "value"}, max_tokens=10)
+''',
+    )
+    for scan in (scan_project(tmp_path), scan_project(tmp_path)):
+        call = scan.routes[0].calls[0]
+        assert call.prompts[0].template == "Café 😀 " + r"\ud83d"
+        assert call.request["metadata"] == {r"\ude00": "value"}
+        assert any("Unpaired surrogate" in warning for warning in scan.warnings)
+        store = ProjectStore(tmp_path)
+        store.save_scan(scan)
+        assert store.load_scan() == scan
+
+
+@pytest.mark.parametrize("old_version", [7, 8])
+def test_javascript_json_surrogates_are_safe_and_old_cache_is_invalidated(tmp_path, old_version):
+    write(
+        tmp_path,
+        "app.js",
+        r'''
+const messages = JSON.parse('[{"role":"user","content":"Café \\ud83d\\ude00 \\ud83d"}]');
+export function ask() {
+    return client.chat.completions.create({model: "m/test", messages, max_tokens: 10});
+}
+''',
+    )
+    cold = scan_project(tmp_path)
+    cache_path = tmp_path / ".airoute/cache.json"
+    cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    cache["version"] = old_version
+    cache["files"]["app.js"]["data"]["functions"] = []
+    cache_path.write_text(json.dumps(cache), encoding="utf-8")
+    refreshed = scan_project(tmp_path)
+    warm = scan_project(tmp_path)
+    assert refreshed.files_cached == 0
+    assert warm.files_cached == 1
+    assert cold.routes == refreshed.routes == warm.routes
+    assert cold.warnings == refreshed.warnings == warm.warnings
+    for scan in (cold, refreshed, warm):
+        call = scan.routes[0].calls[0]
+        assert call.request["messages"][0]["content"] == "Café 😀 " + r"\ud83d"
+        assert call.prompts[0].template == "Café 😀 " + r"\ud83d"
+        assert any("Unpaired surrogate" in warning for warning in scan.warnings)
+        store = ProjectStore(tmp_path)
+        store.save_scan(scan)
+        assert store.load_scan() == scan
+
+
+@pytest.mark.parametrize("suffix", ["js", "ts", "tsx"])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_unicode_duplicate_keys_keep_javascript_last_value(tmp_path, suffix, as_json):
+    metadata = r'{"😀":"first", "\ud83d\ude00":"second", "😀":"third"}'
+    expression = (
+        "JSON.parse(" + json.dumps(metadata, ensure_ascii=False) + ")" if as_json else metadata
+    )
+    write(
+        tmp_path, f"app.{suffix}",
+        'export function ask() { return client.chat.completions.create({'
+        'model: "m/test", messages: [{role:"user", content:"hi"}], '
+        f'metadata: {expression}, max_tokens:10}}); }}',
+    )
+    cold = scan_project(tmp_path)
+    warm = scan_project(tmp_path)
+    uncached = scan_project(tmp_path, use_cache=False)
+    assert warm.files_cached == 1
+    assert cold.routes == warm.routes == uncached.routes
+    for scan in (cold, warm, uncached):
+        call = scan.routes[0].calls[0]
+        assert call.request["metadata"] == {"😀": "third"}
+        assert not call.unresolved
+        assert not scan.warnings
+        store = ProjectStore(tmp_path)
+        store.save_scan(scan)
+        assert store.load_scan() == scan
+
+
+@pytest.mark.parametrize("suffix", ["js", "ts", "tsx"])
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("field", ["metadata", "response_format"])
+def test_lossy_unicode_key_collision_requires_recipe_review(tmp_path, suffix, as_json, reverse, field):
+    from airoute._source import is_dynamic
+    from airoute.planner import build_recipe
+
+    entries = [r'"\ud83d":"surrogate"', r'"\\ud83d":"literal"']
+    if reverse:
+        entries.reverse()
+    value = '{"keep":"intact",' + ",".join(entries) + "}"
+    expression = "JSON.parse(" + json.dumps(value) + ")" if as_json else value
+    write(
+        tmp_path, f"app.{suffix}",
+        'export function ask() { return client.chat.completions.create({'
+        'model:"m/test", messages:[{role:"user", content:"hi"}], '
+        f'{field}: {expression}, max_tokens:10}}); }}',
+    )
+    cold = scan_project(tmp_path)
+    warm = scan_project(tmp_path)
+    uncached = scan_project(tmp_path, use_cache=False)
+    assert warm.files_cached == 1
+    assert cold.routes == warm.routes == uncached.routes
+    assert cold.warnings == warm.warnings == uncached.warnings
+    for scan in (cold, warm, uncached):
+        call = scan.routes[0].calls[0]
+        assert call.request[field]["keep"] == "intact"
+        assert is_dynamic(call.request[field][r"\ud83d"])
+        assert any("Unicode key collision" in issue for issue in call.unresolved)
+        assert any("surrogate" in source and "literal" in source for source in call.context_sources)
+        recipe = build_recipe(scan.routes[0], scan)
+        assert any("Unicode key collision" in issue for issue in recipe.unresolved)
+        store = ProjectStore(tmp_path)
+        store.save_scan(scan)
+        reloaded = store.load_scan()
+        assert reloaded == scan
+        reloaded_recipe = build_recipe(reloaded.routes[0], reloaded)
+        assert any("Unicode key collision" in issue for issue in reloaded_recipe.unresolved)
+        store.save_recipe(recipe)
+        assert store.load_recipe(recipe.route_id) == recipe

@@ -60,3 +60,50 @@ def test_doctor_does_not_expose_credentials(monkeypatch):
     assert result.exit_code == 0
     assert "configured" in result.output
     assert "synthetic-test-credential" not in result.output
+
+
+def test_unicode_scan_plan_reload_and_report(tmp_path, monkeypatch):
+    secret = "sk-or-v1-" + "a" * 48
+    (tmp_path / "Café 😀.js").write_text(
+        'throw new Error("The audited app must never execute");\n'
+        'export function ask() { return client.chat.completions.create({'
+        'model: "m/test", messages: [{role: "user", content: '
+        r'"Café \ud83d\ude00 orphan \ud83d '
+        + secret + '"}], max_tokens: 10}); }',
+        encoding="utf-8",
+    )
+
+    async def deny_network(*args, **kwargs):
+        raise AssertionError("Offline workflow attempted network access")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", deny_network)
+    runner = CliRunner()
+    for _ in range(2):
+        scanned = runner.invoke(app, ["scan", str(tmp_path), "--json"])
+        assert scanned.exit_code == 0, scanned.output
+        scan = json.loads(scanned.output)
+        call = scan["routes"][0]["calls"][0]
+        assert call["prompts"][0]["template"] == (
+            "Café 😀 orphan " + r"\ud83d" + " [REDACTED_CREDENTIAL]"
+        )
+        route_id = scan["routes"][0]["id"]
+        planned = runner.invoke(app, ["plan", route_id, "--path", str(tmp_path), "--json"])
+        assert planned.exit_code == 0, planned.output
+        assert "Café 😀" in planned.output
+        for format in ("html", "md", "json"):
+            report = runner.invoke(app, ["report", "--path", str(tmp_path), "--format", format])
+            assert report.exit_code == 0, report.output
+    for path in (tmp_path / ".airoute").rglob("*"):
+        if path.is_file():
+            content = path.read_text(encoding="utf-8")
+            assert secret not in content
+    html = (tmp_path / ".airoute/reports/audit.html").read_text(encoding="utf-8")
+    assert "Café 😀" in html
+    assert "Unpaired surrogate" in html
+    markdown = (tmp_path / ".airoute/reports/audit.md").read_text(encoding="utf-8")
+    assert "Café 😀" in markdown
+    assert "Unpaired surrogate" in markdown
+    exported = json.loads((tmp_path / ".airoute/reports/audit.json").read_text(encoding="utf-8"))
+    assert exported["scan"]["routes"][0]["calls"][0]["prompts"][0]["template"] == (
+        "Café 😀 orphan " + r"\ud83d" + " [REDACTED_CREDENTIAL]"
+    )
