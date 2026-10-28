@@ -6,6 +6,40 @@ from typer.testing import CliRunner
 from airoute.cli import app
 
 
+def test_external_state_workflow_keeps_audited_project_untouched(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    state = tmp_path / "records"
+    source = 'def ask(text): return client.chat.completions.create(model="m/test", messages=[{"role":"user", "content":text}], max_tokens=16)\n'
+    (project / "app.py").write_text(source)
+
+    async def deny_network(*args, **kwargs):
+        raise AssertionError("Offline audit attempted network access")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", deny_network)
+    runner = CliRunner()
+    scanned = runner.invoke(app, ["scan", str(project), "--state-dir", str(state), "--json"])
+    assert scanned.exit_code == 0, scanned.output
+    route = json.loads(scanned.output)["routes"][0]["id"]
+    for command in [
+        ["trace", route, "--json"],
+        ["plan", route, "--json"],
+        ["test", route, "--json"],
+        ["history", "--json"],
+        ["report", "--format", "html"],
+    ]:
+        result = runner.invoke(app, command + ["--path", str(project), "--state-dir", str(state)])
+        assert result.exit_code == 0, result.output
+    assert sorted(path.name for path in project.iterdir()) == ["app.py"]
+    assert (project / "app.py").read_text() == source
+    assert (state / "reports" / "audit.html").is_file()
+    other = tmp_path / "other"
+    other.mkdir()
+    rejected = runner.invoke(app, ["scan", str(other), "--state-dir", str(state)])
+    assert rejected.exit_code != 0
+    assert "different project" in rejected.output
+
+
 def test_scan_plan_preview_report_without_imports_or_network(tmp_path, monkeypatch):
     (tmp_path / "feature.py").write_text("""from openai import OpenAI
 raise RuntimeError("The audited app must never execute")
@@ -66,10 +100,9 @@ def test_unicode_scan_plan_reload_and_report(tmp_path, monkeypatch):
     secret = "sk-or-v1-" + "a" * 48
     (tmp_path / "Café 😀.js").write_text(
         'throw new Error("The audited app must never execute");\n'
-        'export function ask() { return client.chat.completions.create({'
+        "export function ask() { return client.chat.completions.create({"
         'model: "m/test", messages: [{role: "user", content: '
-        r'"Café \ud83d\ude00 orphan \ud83d '
-        + secret + '"}], max_tokens: 10}); }',
+        r'"Café \ud83d\ude00 orphan \ud83d ' + secret + '"}], max_tokens: 10}); }',
         encoding="utf-8",
     )
 

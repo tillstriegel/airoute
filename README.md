@@ -40,7 +40,7 @@ airoute doctor              # Dependencies and credential presence
 
 The demo contains intentionally inefficient source, not simulated measurements. It makes no paid requests. Files are copied to a temporary project so you can edit recipes and export reports without modifying the installation.
 
-The left pane is a searchable route navigator. The right pane contains Overview, Trace, Source, Prompts, and Findings. Actions open the recipe editor, experiment configuration, model browser, history, and report export. Help and the command palette expose shortcuts. The interface works with keyboard or mouse and adapts to an 80×24 terminal.
+The left pane searches routes, models and input keys, filters source scope, and orders actionable issues first. The right pane contains Overview, Trace, Source, Prompts, Findings, Inputs [6], and Gaps [7]. Inputs shows exact possible values, mappings, defaults, conditions and source references for each request. Actions open the recipe editor, experiment configuration, model browser, history, and report export. Help and the command palette expose shortcuts. The interface works with keyboard or mouse and adapts to an 80×24 terminal.
 
 ## Scriptable workflow
 
@@ -123,6 +123,29 @@ Self-contained HTML, Markdown and JSON reports combine prioritized findings, rou
 
 Add `.airoute/` to the audited project's ignore file if you do not want to version local records. Records may contain prompts, fixtures and model outputs. Obvious credential literals are redacted; this is not a general personal-data classifier.
 
+Use `--state-dir` to keep all audit state outside a read-only project. Give each project its own directory. The store binds that directory to the canonical project root and rejects root mismatches and symlinked state paths.
+
+```bash
+airoute scan /path/to/app --state-dir /path/to/audit-state
+airoute trace ROUTE_ID --path /path/to/app --state-dir /path/to/audit-state
+airoute plan ROUTE_ID --path /path/to/app --state-dir /path/to/audit-state
+airoute test ROUTE_ID --path /path/to/app --state-dir /path/to/audit-state
+airoute history --path /path/to/app --state-dir /path/to/audit-state
+airoute report --path /path/to/app --state-dir /path/to/audit-state
+airoute report --path /path/to/app --state-dir /path/to/audit-state --scope all
+airoute tui /path/to/app --state-dir /path/to/audit-state
+```
+
+For the current local source, use `uv run --project /path/to/airoute airoute ...`. `uv tool run --from /path/to/airoute` may reuse a cached wheel. No audited application needs to be installed or started.
+
+`scan` and HTML/Markdown reports show production routes by default; `--scope all`, `--scope test`, and `--scope development` expose the other inventories. JSON always includes all scopes. Provider boundary counts use unique source locations, while route requests represent possible invocation paths. Reports share repeated input evidence, retain path contexts, and link repeated gaps to a root gap index. Analysis gaps appear separately from observations and optimization hypotheses.
+
+The TUI exports the selected source scope and names it in the confirmation. Its overview distinguishes configurations at a shared provider site, including different model/cap settings and input origins. Finding groups identify only the call instances that produced the finding. Old source-level findings without a unique call identity remain visibly unattributed.
+
+Request provenance distinguishes literals, imported configuration, request fields and unresolved logic. A finite mapping can constrain provider values without proving which options a UI exposes. Freeform request input stays freeform, and unknown transformations retain input evidence where supported. Possible choices never select a replay baseline. Dynamic or conditional values need explicit recipe fixtures.
+
+Rejecting membership guards can prove accepted backend enums. Configuration mappings, backend acceptance and UI choices have separate labels. A consulted mapping can remain a partial candidate set when normalization, modality filters or overrides are unresolved. Model-specific presets do not establish a user selection control. A connected `influence / may_reach` path shows source dependence, while a reconstructed payload recovers visible request construction. Influence paths remain blocked from replay until their gaps are bound explicitly.
+
 Scan records preserve Unicode text and combine UTF-16 surrogate pairs into Unicode characters. Unpaired surrogate code units are shown as visible `\uXXXX` text so caches, saved scans and reports remain valid UTF-8. A scan warning identifies each affected file; reconstructed values need fixture review because this representation is lossy.
 
 If lossy escaping makes distinct object keys identical, the affected value becomes a fixture placeholder. The call and recipe remain unresolved until the collision is reviewed and the value is supplied.
@@ -130,6 +153,10 @@ If lossy escaping makes distinct object keys identical, the affected value becom
 ## Limits of this release
 
 - Static tracing supports specific syntax and SDK patterns. Reflection, generated code, plugin dispatch, dynamic imports and arbitrary transformations can remain unresolved.
+- Explicit imports, local objects, dataclass replacement, closures, lambdas, generator calls and invoked callbacks have bounded support. Unused function references do not establish invocation. Referenced local JSON can feed finite configuration summaries through supported loops, comprehensions and dataclass records. Summaries interpret source as data; unknown effects stop the summary. They allow at most 40,000 steps, 512 items per iteration and 200 KB per JSON asset, with hash and symlink checks. Arbitrary runtime mutation and UI-to-server flows can remain unresolved.
+- Configuration allocation is checked before construction and serialization: 4,096 items per container, 200,000 characters per string, four million conservative allocation units per summary and 32 million shared units per scan. These are additional limits; a JSON asset can reach the allocation limit before its size limit. Known writes or mutations invalidate stale computed/imported initializers. Unicode normalization also applies to computed values; lossy escapes or key collisions require fixture review.
+- Graph tracing limits each route to 512 wrapper expansions, 20 levels and 256 requests. Symbolic expressions have a 2,048-node bound. Coverage discloses bounded routes; any otherwise omitted provider site remains as a low-confidence “boundary only” record. This is an analysis gap, not a clean route or a verified execution path.
+- Production entrypoints can recover up to eight missing sink functions through separate focused influence paths. Each path keeps the same graph bounds and uses a three-level value-helper limit. Known return structure can survive that limit; effective values and runtime branch decisions remain unverified. Request inputs on trace edges help locate where field dependence becomes unknown.
 - Request reconstruction does not establish production execution, traffic, cache reuse or application integration correctness.
 - Synthetic tests need representative inputs and independent acceptance criteria. Human checks remain unverified; they do not auto-pass.
 - Core audits and checks are deterministic. This release does not make internal LLM judging calls or automatically rewrite source code.

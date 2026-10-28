@@ -55,6 +55,7 @@ from airoute.models import (
     ScanResult,
     SourceRef,
 )
+from airoute.presentation import call_groups, digest, grouped_findings, input_summary, SEVERITY
 
 INK = "#11181b"
 PAPER = "#e7e4d9"
@@ -127,27 +128,52 @@ def safe_source(
 
 def build_overview(route: Route) -> Group:
     lines: list[Any] = []
+    sites = {}
+    for call, contexts in call_groups(route, settings_only=True):
+        sites.setdefault((call.source.file, call.source.line, call.callee), []).append(
+            (call, contexts)
+        )
     lines.append(Text("THE ROUTE", style=f"bold {MUTED}"))
     lines.append(
         Text(
-            f"{len(route.calls)} AI call{'s' if len(route.calls) != 1 else ''} · {route.confidence} trace confidence",
+            f"{route.scope.upper()} · {len(sites)} distinct calls / {len(route.calls)} possible contexts · {route.confidence} confidence",
             style=PAPER,
         )
     )
     lines.append(Text(""))
-    for index, call in enumerate(route.calls, 1):
-        title = Text(f"{index:02}  ", style=MINT)
-        title.append(call.kind.upper(), style=f"bold {PAPER}")
-        title.append(f"  {call.model or 'model unresolved'}", style=MUTED)
-        lines.append(title)
-        lines.append(
-            Text(f"    {call.source.file}:{call.source.line} · {call.callee}", style=MUTED)
+    for index, configurations in enumerate(list(sites.values())[:6], 1):
+        representative = configurations[0][0]
+        count = sum(len(contexts) for _, contexts in configurations)
+        title = Text(f"{index:02}  {representative.kind.upper()} · ", style=f"bold {MINT}")
+        title.append(
+            f"{len(configurations)} "
+            + ("path-specific configurations" if len(configurations) > 1 else "configuration")
+            + f" / {count} contexts",
+            style=PAPER,
         )
-        if call.parameters:
-            settings = ", ".join(
-                f"{key}={value}"
-                for key, value in call.parameters.items()
-                if key
+        lines += [
+            title,
+            Text(
+                f"    {representative.source.file}:{representative.source.line} · {representative.callee}",
+                style=MUTED,
+            ),
+        ]
+        for call, contexts in configurations[:3]:
+            model_input = next((item for item in call.inputs if item.field == "model"), None)
+            label = input_summary(model_input) if model_input else call.model or "model unknown"
+            lines.append(
+                Text(
+                    "    "
+                    + label
+                    + (" · may reach" if call.reachability == "may_reach" else "")
+                    + f" · {len(contexts)} contexts",
+                    style=COPPER if len(configurations) > 1 else PAPER,
+                )
+            )
+            settings = {
+                item.field: input_summary(item)
+                for item in call.inputs
+                if item.field
                 in {
                     "max_tokens",
                     "max_output_tokens",
@@ -158,23 +184,65 @@ def build_overview(route: Route) -> Group:
                     "size",
                     "n",
                 }
-            )
+            }
+            for name in {
+                "max_tokens",
+                "max_output_tokens",
+                "temperature",
+                "reasoning_effort",
+                "quality",
+                "size",
+                "n",
+            }:
+                if name not in settings and name in call.parameters:
+                    value = call.parameters[name]
+                    settings[name] = (
+                        str(value)
+                        if isinstance(value, (int, float, bool))
+                        else "configured; inspect Inputs"
+                    )
             if settings:
-                lines.append(Text(f"    {settings}", style=MUTED))
+                lines.append(
+                    Text(
+                        "    "
+                        + " · ".join(
+                            f"{name}: {value}" for name, value in sorted(settings.items())
+                        ),
+                        style=MUTED,
+                    )
+                )
+        if len(configurations) > 3:
+            lines.append(
+                Text(
+                    f"    {len(configurations) - 3} more configurations · inspect Inputs / Trace",
+                    style=MUTED,
+                )
+            )
         lines.append(Text(""))
-    if route.findings:
+    if len(sites) > 6:
+        lines.append(
+            Text(f"{len(sites) - 6} more distinct calls · inspect Trace and Inputs", style=MUTED)
+        )
+    issues = [item for item in grouped_findings(route) if item.category != "gap"]
+    if issues:
         lines.append(Text("WORTH INVESTIGATING", style=f"bold {MUTED}"))
-        for finding in route.findings[:4]:
+        for finding in issues[:4]:
             color = RED if finding.severity == "high" else COPPER
-            lines.append(Text(f"• {finding.title}", style=color))
+            lines.append(
+                Text(
+                    f"{finding.severity.upper()} / {finding.category} · {finding.title}",
+                    style=color,
+                )
+            )
         lines.append(Text(""))
     unresolved = list(
         dict.fromkeys(route.unresolved + [item for call in route.calls for item in call.unresolved])
     )
     if unresolved:
         lines.append(Text("OPEN QUESTIONS", style=f"bold {COPPER}"))
-        for item in unresolved[:6]:
-            lines.append(Text(f"? {item}", style=MUTED))
+        lines.append(
+            Text(f"{len(unresolved)} analysis gaps · inspect Gaps (shortcut 7)", style=MUTED)
+        )
     else:
         lines.append(Text("Visible request structure resolved from code.", style=MUTED))
     return Group(*lines)
@@ -208,24 +276,50 @@ def build_trace(route: Route) -> Group:
     edges: list[Any] = [root]
     if route.edges:
         edges.extend([Text(""), Text("DISCOVERED LINKS", style=f"bold {MUTED}")])
-        for edge in route.edges[:24]:
+        edges.append(
+            Text(
+                "Edge input keys show helper dependence; effective provider fields can remain unknown.",
+                style=MUTED,
+            )
+        )
+        seen = set()
+        for edge in route.edges:
+            signature = (
+                edge.source,
+                edge.target,
+                edge.label,
+                json.dumps(edge.input_keys, sort_keys=True),
+            )
+            if signature in seen:
+                continue
+            seen.add(signature)
             edges.append(
                 Text(
                     f"{edge.source} → {edge.target}  ·  {edge.label} ({edge.confidence})",
                     style=MUTED,
                 )
             )
+            fields = {
+                name: keys
+                for name, keys in edge.input_keys.items()
+                if keys and ("." not in name or name.endswith(".model"))
+            }
+            if fields:
+                edges.append(
+                    Text("  Input keys: " + json.dumps(fields, ensure_ascii=False), style=COPPER)
+                )
     return Group(*edges)
 
 
 def build_findings(route: Route) -> Group:
-    if not route.findings:
+    findings = [item for item in grouped_findings(route) if item.category != "gap"]
+    if not findings:
         return Group(
             Text("No deterministic findings on this route.", style=PAPER),
             Text("That is not a claim of optimal cost or quality.", style=MUTED),
         )
     lines: list[Any] = []
-    for finding in route.findings:
+    for finding in findings:
         color = (
             RED if finding.severity == "high" else COPPER if finding.severity == "medium" else MINT
         )
@@ -235,7 +329,7 @@ def build_findings(route: Route) -> Group:
             [
                 heading,
                 Text(
-                    f"{finding.evidence} evidence · {finding.confidence} confidence · {finding.rule_id}",
+                    f"{finding.category} · {finding.evidence} evidence · {finding.confidence} confidence · {finding.rule_id}",
                     style=MUTED,
                 ),
                 Text(""),
@@ -1044,10 +1138,17 @@ class AirouteApp(App[None]):
         Binding("3", "tab('source')", "Source", show=False),
         Binding("4", "tab('prompts')", "Prompts", show=False),
         Binding("5", "tab('findings')", "Findings", show=False),
+        Binding("6", "tab('inputs')", "Inputs", show=False),
+        Binding("7", "tab('gaps')", "Gaps", show=False),
     ]
 
     def __init__(
-        self, project: Path | str, *, demo: bool = False, initial_scan: ScanResult | None = None
+        self,
+        project: Path | str,
+        *,
+        demo: bool = False,
+        initial_scan: ScanResult | None = None,
+        state_dir: Path | str | None = None,
     ) -> None:
         self._safe_monochrome = SafeMonochrome()
         super().__init__()
@@ -1060,7 +1161,9 @@ class AirouteApp(App[None]):
         self.stale_recipes_notified: set[str] = set()
         from airoute.storage import ProjectStore
 
-        self.store = ProjectStore(self.project)
+        self.store = ProjectStore(self.project, state_dir)
+        if initial_scan is not None and Path(initial_scan.project_root).resolve() != self.project:
+            raise ValueError("Initial scan belongs to a different project root.")
         self.theme = "textual-dark"
 
     def get_line_filters(self) -> Sequence[LineFilter]:
@@ -1086,11 +1189,22 @@ class AirouteApp(App[None]):
             with Vertical(id="route-nav"):
                 yield Label("ROUTES", id="routes-title")
                 yield Input(placeholder="Find a route…", id="route-search")
+                yield Select(
+                    [
+                        ("All scopes", "all"),
+                        ("Production", "production"),
+                        ("Tests", "test"),
+                        ("Development", "development"),
+                    ],
+                    value="all",
+                    allow_blank=False,
+                    id="route-scope",
+                )
                 yield DataTable(
                     id="route-table",
                     cursor_type="row",
                     zebra_stripes=False,
-                    show_header=False,
+                    show_header=True,
                     cell_padding=0,
                 )
                 yield Static("[/] search   [↑↓] explore", id="route-hint", markup=False)
@@ -1119,12 +1233,31 @@ class AirouteApp(App[None]):
                     with TabPane("Findings", id="findings"):
                         with VerticalScroll():
                             yield Static("", id="findings-content")
+                    with TabPane("Inputs", id="inputs"):
+                        yield Select(
+                            [("Choose a call", "none")],
+                            value="none",
+                            allow_blank=False,
+                            id="input-call",
+                        )
+                        yield TextArea(
+                            "", id="inputs-content", read_only=True, show_line_numbers=False
+                        )
+                    with TabPane("Gaps", id="gaps"):
+                        yield TextArea(
+                            "", id="gaps-content", read_only=True, show_line_numbers=False
+                        )
         yield Static("LOCAL  ·  application stays stopped", id="status-line")
         yield Footer()
 
     def on_mount(self) -> None:
         table = self.query_one("#route-table", DataTable)
-        table.add_columns("Route", "")
+        table.add_column(
+            "Route",
+            width=14 if self.size.width < 100 else min(23, int(self.size.width * 0.31) - 12),
+            key="route",
+        )
+        table.add_column("Issues", width=6, key="issues")
         if self.scan is not None:
             self.apply_scan(self.scan)
         else:
@@ -1205,7 +1338,11 @@ class AirouteApp(App[None]):
         try:
             from airoute.scanner import scan_project
 
-            result = scan_project(self.project)
+            result = scan_project(
+                self.project,
+                state_dir=self.store.path if self.store.external else None,
+                on_progress=lambda message: self.call_from_thread(self.set_status, message),
+            )
             self.store.save_scan(result)
             self.call_from_thread(self.apply_scan, result)
         except Exception as exc:
@@ -1218,25 +1355,9 @@ class AirouteApp(App[None]):
 
     def apply_scan(self, scan: ScanResult) -> None:
         self.scan = scan
-        findings = sum(len(route.findings) for route in scan.routes)
-        unresolved = sum(
-            bool(route.unresolved or any(call.unresolved for call in route.calls))
-            for route in scan.routes
+        self.query_one("#route-scope", Select).value = (
+            "production" if any(route.scope == "production" for route in scan.routes) else "all"
         )
-        summary = Text()
-        for index, (value, label) in enumerate(
-            [
-                (len(scan.routes), "routes"),
-                (len({call.id for route in scan.routes for call in route.calls}), "AI calls"),
-                (findings, "findings"),
-                (unresolved, "open traces"),
-            ]
-        ):
-            if index:
-                summary.append("     ", style=MUTED)
-            summary.append(str(value), style=f"bold {MINT if index < 2 else COPPER}")
-            summary.append(" " + label, style=MUTED)
-        self.query_one("#scan-summary", Static).update(summary)
         self.populate_routes(self.query_one("#route-search", Input).value)
         message = f"LOCAL · {scan.files_scanned} files scanned · {scan.files_cached} cached · {len(scan.warnings)} scan notes [n]"
         self.set_status(message)
@@ -1262,6 +1383,22 @@ class AirouteApp(App[None]):
             return
         selected = self.selected_route.id if self.selected_route else None
         search = query.casefold().strip()
+        scope = self.query_one("#route-scope", Select).value
+        scoped_routes = [
+            route for route in self.scan.routes if scope == "all" or route.scope == scope
+        ]
+        scoped = self.scan.model_copy(update={"routes": scoped_routes})
+        counts = digest(scoped)
+        inventory = counts["boundaries"]
+        summary = Text(
+            f"{str(scope).upper()} · {len(scoped_routes)} possible routes · {counts['issues']} issues · {counts['request_controlled_calls']} request-controlled calls\n",
+            style=MINT,
+        )
+        summary.append(
+            f"All-source boundaries: {inventory.get('production', 0)} production · {inventory.get('test', 0)} test · {inventory.get('development', 0)} dev",
+            style=MUTED,
+        )
+        self.query_one("#scan-summary", Static).update(summary)
         self.filtered_routes = [
             route
             for route in self.scan.routes
@@ -1272,14 +1409,36 @@ class AirouteApp(App[None]):
                 + route.entrypoint.file
                 + " "
                 + " ".join(call.model or "" for call in route.calls)
+                + " "
+                + " ".join(
+                    item.field
+                    + " "
+                    + " ".join(item.input_keys)
+                    + " "
+                    + " ".join(
+                        str(option.value) for option in item.options if item.field == "model"
+                    )
+                    for call in route.calls
+                    for item in call.inputs
+                )
             ).casefold()
+            and (scope == "all" or route.scope == scope)
         ]
+        self.filtered_routes.sort(
+            key=lambda route: (
+                min(
+                    (SEVERITY[f.severity] for f in route.findings if f.category != "gap"), default=4
+                ),
+                route.entrypoint.file,
+                route.entrypoint.line,
+            )
+        )
         table = self.query_one("#route-table", DataTable)
         table.clear()
         for route in self.filtered_routes:
             severe = any(finding.severity == "high" for finding in route.findings)
             count = Text(
-                "  " + (str(len(route.findings)) if route.findings else "·"),
+                "  " + str(sum(item.category != "gap" for item in grouped_findings(route))),
                 style=RED if severe else COPPER if route.findings else MUTED,
             )
             table.add_row(Text(route.name, style=PAPER), count, key=route.id)
@@ -1299,21 +1458,39 @@ class AirouteApp(App[None]):
             for content_id in ("trace-content", "source-content", "findings-content"):
                 self.query_one("#" + content_id, Static).update("")
             self.query_one("#prompt-content", TextArea).load_text("")
+            self.query_one("#inputs-content", TextArea).load_text("")
+            self.query_one("#gaps-content", TextArea).load_text("")
 
     @on(Input.Changed, "#route-search")
     def search_routes(self, event: Input.Changed) -> None:
         self.populate_routes(event.value)
 
+    @on(Select.Changed, "#route-scope")
+    def filter_scope(self, event: Select.Changed) -> None:
+        self.populate_routes(self.query_one("#route-search", Input).value)
+
     @on(DataTable.RowHighlighted, "#route-table")
     def highlight_route(self, event: DataTable.RowHighlighted) -> None:
-        if self.scan:
-            route = next(
-                (route for route in self.scan.routes if route.id == event.row_key.value), None
-            )
+        table = self.query_one("#route-table", DataTable)
+        if self.scan and table.row_count:
+            current = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            if event.row_key.value != current:
+                return
+            route = next((route for route in self.filtered_routes if route.id == current), None)
             if route:
                 self.select_route(route)
 
     def select_route(self, route: Route) -> None:
+        index = next(
+            (i for i, item in enumerate(self.filtered_routes) if item.id == route.id), None
+        )
+        if index is None:
+            return
+        table = self.query_one("#route-table", DataTable)
+        if table.cursor_row != index:
+            table.move_cursor(row=index)
+        if self.selected_route is route:
+            return
         self.selected_route = route
         heading = Text(route.name + "\n", style=f"bold {PAPER}")
         heading.append(f"{route.entrypoint.file}:{route.entrypoint.line}", style=MUTED)
@@ -1354,6 +1531,69 @@ class AirouteApp(App[None]):
                 )
         self.query_one("#prompt-content", TextArea).load_text("\n".join(prompts))
         self.query_one("#findings-content", Static).update(build_findings(route))
+        options = [
+            (f"{index}. {call.kind} · {Path(call.source.file).name}:{call.source.line}", call.id)
+            for index, call in enumerate(route.calls, 1)
+        ]
+        self.query_one("#input-call", Select).set_options(options or [("No calls", "none")])
+        self.query_one("#input-call", Select).value = route.calls[0].id if route.calls else "none"
+        self.show_inputs(route.calls[0].id if route.calls else "none")
+        gaps = list(
+            dict.fromkeys(
+                route.unresolved
+                + [gap for call in route.calls for gap in call.unresolved]
+                + [item.description for item in route.findings if item.category == "gap"]
+            )
+        )
+        self.query_one("#gaps-content", TextArea).load_text(
+            "ANALYSIS GAPS · possible paths, not observed traffic\n\n" + "\n\n".join(gaps)
+            if gaps
+            else "No recorded analysis gaps. Static analysis does not prove runtime behavior."
+        )
+
+    def show_inputs(self, call_id: str) -> None:
+        call = (
+            next((call for call in self.selected_route.calls if call.id == call_id), None)
+            if self.selected_route
+            else None
+        )
+        lines = []
+        if call:
+            inputs = sorted(
+                call.inputs,
+                key=lambda item: (
+                    item.field != "model",
+                    item.origin != "request",
+                    item.field in {"messages", "input", "prompt", "system", "contents"},
+                    item.field,
+                ),
+            )
+            lines += [f"{call.resolution.upper()} / {call.reachability.upper()}", ""]
+            lines += [item.field.upper() + " · " + input_summary(item) for item in inputs]
+            lines += [
+                "",
+                "Possible values; explicit replay fixtures required.",
+                "Request input does not establish UI visibility or validation.",
+                "",
+                f"SOURCE · {call.source.file}:{call.source.line}",
+                "",
+                "EXACT VALUES AND EVIDENCE",
+                "",
+            ]
+            for item in inputs:
+                lines += [
+                    item.field.upper() + " · " + input_summary(item),
+                    json.dumps(item.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                    "",
+                ]
+        self.query_one("#inputs-content", TextArea).load_text("\n".join(lines))
+
+    @on(Select.Changed, "#input-call")
+    def select_input_call(self, event: Select.Changed) -> None:
+        self.show_inputs(str(event.value))
+
+    def on_resize(self, event) -> None:
+        self.set_class(event.size.width < 100, "compact")
 
     def show_source(self, source_ref: SourceRef) -> None:
         source, first_line = safe_source(
@@ -1473,9 +1713,10 @@ class AirouteApp(App[None]):
             from airoute.reports import write_report
 
             path = self.store._directory("reports", create=True) / "audit.html"
-            result = write_report(self.scan, self.store.list_runs(), path, "html")
-            self.set_status(f"REPORT SAVED · {result}")
-            self.notify("HTML evidence report exported.")
+            scope = str(self.query_one("#route-scope", Select).value)
+            result = write_report(self.scan, self.store.list_runs(), path, "html", scope=scope)
+            self.set_status(f"REPORT SAVED · {scope} scope · {result}")
+            self.notify(f"HTML evidence report exported ({scope} scope).")
         except Exception as exc:
             self.notify(f"Export failed: {exc}", severity="error")
 

@@ -77,3 +77,12 @@ def test_clean_bounded_request_does_not_receive_generic_model_warning():
         parameters={"max_tokens": 256, "temperature": 0},
     )
     assert audit_route(route) == []
+
+
+def test_unrelated_source_words_are_not_payload_growth_evidence():
+    route = route_for(
+        prompts=[PromptPart(template="Summarize the supplied text.")],
+        parameters={"max_tokens": 64},
+        context=["audit_history = database.all_documents()"],
+    )
+    assert not any(item.rule_id.startswith("context.") for item in audit_route(route))

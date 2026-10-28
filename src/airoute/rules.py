@@ -37,7 +37,13 @@ def audit_route(route: Route) -> list[Finding]:
                 recommendation=recommendation,
                 source=call.source,
                 route_id=route.id,
+                call_id=call.id,
                 details=details or {},
+                category="gap"
+                if rule in {"model.unresolved", "trace.prompt_unknown"}
+                else "hypothesis"
+                if evidence == "estimated"
+                else "observation",
             )
         )
 
@@ -46,7 +52,8 @@ def audit_route(route: Route) -> list[Finding]:
         prompts = call.prompts
         all_text = "\n".join(prompt.template for prompt in prompts)
         source = "\n".join(call.context_sources)
-        combined = all_text + "\n" + source
+        # Context names count only when they are present in the reconstructed payload.
+        combined = " ".join(TOKEN.findall(all_text))
         classifier = bool(
             re.search(
                 r"classif|label|categor|routing|route_intent|decid",
@@ -65,7 +72,7 @@ def audit_route(route: Route) -> list[Finding]:
             config = params.get("generation_config", params.get("config", {}))
             if cap is None and isinstance(config, dict):
                 cap = config.get("max_output_tokens", config.get("maxOutputTokens"))
-            if cap is None:
+            if cap is None and not any(key.startswith("__dynamic_") for key in params):
                 add(
                     call,
                     "output.unbounded",
@@ -182,7 +189,7 @@ def audit_route(route: Route) -> list[Finding]:
                 "workflow.loop",
                 "Model requests multiply inside a loop",
                 f"This AI call is nested in {call.loop_depth} loop(s). The route's true cost depends on iteration counts and retries.",
-                "Set a tested upper bound and total route budget. Compare batching or bounded concurrency where the task permits it; include every attempt in cost accounting.",
+                "Verify iteration and retry bounds and a total route budget. Compare batching or bounded concurrency where the task permits it; include every attempt in cost accounting.",
                 severity="high",
                 details={"loop_depth": call.loop_depth, "conditions": call.conditions},
             )
@@ -225,7 +232,9 @@ def audit_route(route: Route) -> list[Finding]:
                     confidence="medium",
                     details={"size": size, "quality": params.get("quality")},
                 )
-        if not call.model:
+        if not call.model and not any(
+            item.field == "model" and item.origin == "request" for item in call.inputs
+        ):
             add(
                 call,
                 "model.unresolved",
@@ -264,4 +273,14 @@ def audit_route(route: Route) -> list[Finding]:
             )
         else:
             seen[signature] = call
-    return findings
+    order = {"high": 0, "medium": 1, "low": 2, "info": 3}
+    return sorted(
+        findings,
+        key=lambda item: (
+            item.category == "gap",
+            order[item.severity],
+            item.confidence != "high",
+            item.rule_id,
+            item.id,
+        ),
+    )

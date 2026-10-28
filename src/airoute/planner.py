@@ -88,6 +88,10 @@ def build_recipe(route: Route, scan: ScanResult | None = None) -> Recipe:
     variables: set[str] = set()
     checks: list[QualityCheck] = []
     for call in route.calls:
+        if call.resolution == "influence" or call.reachability == "may_reach":
+            unresolved.append(
+                f"{call.id}: influence-only path; effective request and runtime reachability require explicit fixture review."
+            )
         request = copy.deepcopy(call.request)
         if isinstance(request.get("json"), dict):
             request = request["json"]

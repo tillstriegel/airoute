@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any
+from airoute._values import request_mapping
 
 from airoute._source import (
     combine_surrogate_pairs,
@@ -246,13 +247,13 @@ def parse_javascript(path: Path, root: Path, source: str) -> dict[str, Any]:
                         and type(args[0]) is type(original)
                     ):
                         return original + args[0]
-                request = args[0] if args and isinstance(args[0], dict) else {}
+                request = request_mapping(args[0]) if args else {}
                 url = args[0] if args and isinstance(args[0], str) else ""
                 if callee == "fetch" and len(args) > 1 and isinstance(args[1], dict):
                     body = args[1].get("body")
-                    request = body if isinstance(body, dict) else {}
+                    request = request_mapping(body)
                 elif callee.endswith(".post") and len(args) > 1 and isinstance(args[1], dict):
-                    request = args[1]
+                    request = request_mapping(args[1])
                 normalized = (
                     imports.get(callee, callee).rsplit(".", 1)[-1] if callee in imports else callee
                 )

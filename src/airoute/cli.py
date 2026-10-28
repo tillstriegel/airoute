@@ -23,6 +23,7 @@ from airoute import DEFAULT_MODEL, __version__
 from airoute.models import Route, RunOptions, ScanResult
 from airoute.reports import number, write_report
 from airoute.storage import ProjectStore
+from airoute.presentation import digest, grouped_findings, input_summary, SEVERITY
 
 app = typer.Typer(
     name="airoute",
@@ -35,6 +36,13 @@ PathOption = Annotated[
     Path,
     typer.Option(
         "--path", "-p", help="Project directory.", exists=True, file_okay=False, resolve_path=True
+    ),
+]
+StateOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--state-dir",
+        help="Keep all audit records outside the audited project. Use a separate directory per project.",
     ),
 ]
 
@@ -67,15 +75,24 @@ def main(
             console.print(ctx.get_help())
 
 
-def _scan(path: Path, *, refresh: bool = False, use_cache: bool = True) -> ScanResult:
-    store = ProjectStore(path)
+def _scan(
+    path: Path, *, refresh: bool = False, use_cache: bool = True, state_dir: Path | None = None
+) -> ScanResult:
+    store = ProjectStore(path, state_dir)
     if not refresh:
         previous = store.load_scan()
-        if previous is not None:
+        if previous is not None and previous.schema_version >= 2:
             return previous
     from airoute.scanner import scan_project
 
-    result = scan_project(path, use_cache=use_cache)
+    result = scan_project(
+        path,
+        use_cache=use_cache,
+        state_dir=state_dir,
+        on_progress=lambda message: (
+            Console(stderr=True).print(Text(message, style="dim")) if sys.stderr.isatty() else None
+        ),
+    )
     store.save_scan(result)
     return result
 
@@ -98,30 +115,81 @@ def resolve_route(scan: ScanResult, query: str) -> Route:
     )
 
 
-def print_scan(scan: ScanResult) -> None:
-    finding_count = sum(len(route.findings) for route in scan.routes)
+def print_scan(scan: ScanResult, scope: str = "all") -> None:
+    summary = digest(scan)
+    inventory = summary["boundaries"]
     console.print(
         Panel.fit(
             Text(
-                f"{len(scan.routes)} routes   {finding_count} findings   {scan.files_scanned} files   {scan.files_cached} cached",
+                f"Provider boundaries: {inventory.get('production', 0)} production · {inventory.get('test', 0)} test · {inventory.get('development', 0)} development\nAll scopes: {len(scan.routes)} possible routes · {summary['issues']} grouped issues · {summary['analysis_gaps']} finding gaps · {summary['bounded_routes']} bounded routes\n{scan.files_scanned} source files · {scan.files_cached} cached · no production measurements",
                 style="bold",
             ),
             title="[green]airoute / scan[/green]",
             border_style="dim",
         )
     )
+    console.print(
+        Text(
+            f"Showing {scope} routes, ordered by actionable severity. Use --scope all for the full inventory.",
+            style="dim",
+        )
+    )
     table = Table(box=None, expand=True, padding=(0, 1))
-    for heading in ["Route / ID", "Calls", "Findings", "Confidence", "Entry point"]:
+    for heading in [
+        "Route / ID",
+        "Scope",
+        "Calls",
+        "Issues",
+        "Model / request control",
+        "Entry point",
+    ]:
         table.add_column(heading, style="" if heading != "Entry point" else "dim")
-    for route in scan.routes:
+    routes = sorted(
+        scan.routes,
+        key=lambda route: (
+            min((SEVERITY[f.severity] for f in route.findings if f.category != "gap"), default=4),
+            route.entrypoint.file,
+            route.entrypoint.line,
+        ),
+    )
+    for route in routes:
+        if scope != "all" and route.scope != scope:
+            continue
+        models = list(
+            dict.fromkeys(
+                input_summary(item)
+                for call in route.calls
+                for item in call.inputs
+                if item.field == "model"
+            )
+        )
         table.add_row(
             Text(route.name + "\n" + route.id),
+            route.scope,
             str(len(route.calls)),
-            str(len(route.findings)),
-            route.confidence,
+            str(sum(f.category != "gap" for f in grouped_findings(route))),
+            Text(
+                "; ".join(models[:2])
+                + (f"; +{len(models) - 2} more (trace)" if len(models) > 2 else "")
+                or "unknown"
+            ),
             Text(f"{route.entrypoint.file}:{route.entrypoint.line}"),
         )
     console.print(table)
+    for finding in [
+        item
+        for item in grouped_findings(scan)
+        if item.category != "gap"
+        and (
+            scope == "all"
+            or any(context["scope"] == scope for context in item.details["affected_routes"])
+        )
+    ][:5]:
+        console.print(
+            Text(
+                f"{finding.severity.upper()} / {finding.category} · {finding.title} · {len(finding.details['affected_routes'])} route contexts"
+            )
+        )
     if not scan.routes:
         console.print(
             "No supported AI call patterns found. Inspect coverage before treating this as a clean audit.",
@@ -136,6 +204,13 @@ def scan(
     path: Annotated[
         Path, typer.Argument(help="Codebase to audit.", exists=True, file_okay=False)
     ] = Path("."),
+    state_dir: StateOption = None,
+    scope: Annotated[
+        str,
+        typer.Option(
+            help="Route scope: production, test, development, or all. JSON always includes the complete inventory."
+        ),
+    ] = "production",
     json_output: Annotated[
         bool, typer.Option("--json", help="Print the complete scan as JSON.")
     ] = False,
@@ -148,15 +223,20 @@ def scan(
     """Read source, trace AI calls, and run deterministic efficiency rules."""
     if fail_on not in (None, "high", "medium", "low"):
         fail("--fail-on must be high, medium, or low.", 2)
+    if scope not in {"production", "test", "development", "all"}:
+        fail("--scope must be production, test, development, or all.", 2)
     try:
-        result = _scan(path, refresh=True, use_cache=not no_cache)
+        result = _scan(path, refresh=True, use_cache=not no_cache, state_dir=state_dir)
         if json_output:
             typer.echo(result.model_dump_json(indent=2))
         else:
-            print_scan(result)
+            print_scan(result, scope)
         levels = {"high": 0, "medium": 1, "low": 2, "info": 3}
         if fail_on and any(
-            levels[f.severity] <= levels[fail_on] for route in result.routes for f in route.findings
+            levels[f.severity] <= levels[fail_on] and f.category != "gap"
+            for route in result.routes
+            if scope == "all" or route.scope == scope
+            for f in route.findings
         ):
             raise typer.Exit(3)
     except (OSError, ValueError) as error:
@@ -167,11 +247,12 @@ def scan(
 def trace(
     route: str,
     path: PathOption = Path("."),
+    state_dir: StateOption = None,
     json_output: Annotated[bool, typer.Option("--json")] = False,
 ):
     """Inspect the call chain, model settings, source evidence, and gaps."""
     try:
-        selected = resolve_route(_scan(path), route)
+        selected = resolve_route(_scan(path, state_dir=state_dir), route)
         if json_output:
             typer.echo(selected.model_dump_json(indent=2))
             return
@@ -189,8 +270,19 @@ def trace(
                 branch.add(Text("Depends on: " + ", ".join(call.depends_on)))
             for condition in call.conditions:
                 branch.add(Text("Condition: " + condition, style="yellow"))
-            if call.parameters:
-                branch.add(Text(json.dumps(call.parameters, ensure_ascii=False)))
+            for item in call.inputs:
+                field = branch.add(Text(item.field + " · " + input_summary(item)))
+                field.add(
+                    Text(
+                        f"Default: {json.dumps(item.default, ensure_ascii=False)} · {item.completeness} set"
+                    )
+                )
+                for option in item.options:
+                    field.add(Text(json.dumps(option.model_dump(), ensure_ascii=False)))
+                for ref in item.sources:
+                    field.add(Text(f"Evidence: {ref.file}:{ref.line} {ref.symbol}", style="dim"))
+                for evidence in item.evidence:
+                    field.add(Text(evidence, style="dim"))
         for gap in selected.unresolved:
             tree.add(Text("Unresolved · " + gap, style="yellow"))
         console.print(tree)
@@ -211,6 +303,7 @@ def trace(
 def plan(
     route: str,
     path: PathOption = Path("."),
+    state_dir: StateOption = None,
     output: Annotated[
         Path | None, typer.Option("--output", "-o", help="Also save the recipe at this path.")
     ] = None,
@@ -220,9 +313,9 @@ def plan(
     from airoute.planner import build_recipe
 
     try:
-        scan_result = _scan(path)
+        scan_result = _scan(path, state_dir=state_dir)
         recipe = build_recipe(resolve_route(scan_result, route), scan_result)
-        saved = ProjectStore(path).save_recipe(recipe)
+        saved = ProjectStore(path, state_dir).save_recipe(recipe)
         if output:
             if output.is_symlink():
                 raise ValueError("Refusing a symlinked recipe output.")
@@ -250,6 +343,7 @@ def plan(
 def test_route(
     recipe: str,
     path: PathOption = Path("."),
+    state_dir: StateOption = None,
     execute: Annotated[
         bool, typer.Option(help="Actually send requests to OpenRouter. Default is a local dry run.")
     ] = False,
@@ -284,7 +378,7 @@ def test_route(
             2,
         )
     try:
-        store = ProjectStore(path)
+        store = ProjectStore(path, state_dir)
         selected = store.load_recipe(recipe)
         options = RunOptions(
             model=model,
@@ -366,18 +460,27 @@ def _print_run(run) -> None:
 @app.command()
 def report(
     path: PathOption = Path("."),
+    state_dir: StateOption = None,
     format: Annotated[str, typer.Option(help="html, md, or json.")] = "html",
     output: Annotated[Path | None, typer.Option("--output", "-o")] = None,
+    scope: Annotated[
+        str,
+        typer.Option(
+            help="production, test, development, or all. JSON always includes every scope."
+        ),
+    ] = "production",
 ):
     """Export source findings and experiments with evidence and uncertainty."""
     try:
-        store = ProjectStore(path)
-        scan_result = _scan(path)
+        if scope not in {"production", "test", "development", "all"}:
+            raise ValueError("--scope must be production, test, development, or all.")
+        store = ProjectStore(path, state_dir)
+        scan_result = _scan(path, state_dir=state_dir)
         ext = "md" if format == "markdown" else format
         if ext not in ("html", "md", "json"):
             raise ValueError("Report format must be html, md, or json.")
         target = output or store._directory("reports", create=True) / ("audit." + ext)
-        saved = write_report(scan_result, store.list_runs(), target, format)
+        saved = write_report(scan_result, store.list_runs(), target, format, scope=scope)
         console.print(Text(str(saved.resolve()), style="green"))
     except (OSError, ValueError) as error:
         fail(str(error))
@@ -435,11 +538,13 @@ def models(
 
 @app.command()
 def history(
-    path: PathOption = Path("."), json_output: Annotated[bool, typer.Option("--json")] = False
+    path: PathOption = Path("."),
+    state_dir: StateOption = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
 ):
     """List stored experiment records."""
     try:
-        runs = ProjectStore(path).list_runs()
+        runs = ProjectStore(path, state_dir).list_runs()
         if json_output:
             typer.echo(json.dumps([run.model_dump(mode="json") for run in runs], indent=2))
             return
@@ -456,11 +561,14 @@ def history(
 
 
 @app.command()
-def tui(path: Annotated[Path, typer.Argument(exists=True, file_okay=False)] = Path(".")):
+def tui(
+    path: Annotated[Path, typer.Argument(exists=True, file_okay=False)] = Path("."),
+    state_dir: StateOption = None,
+):
     """Open the interactive terminal workbench."""
     from airoute.tui import AirouteApp
 
-    AirouteApp(path).run()
+    AirouteApp(path, state_dir=state_dir).run()
 
 
 def create_demo_project(destination: Path | None = None) -> Path:

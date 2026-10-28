@@ -36,8 +36,10 @@ class Finding(Record):
     recommendation: str
     source: SourceRef | None = None
     route_id: str = ""
+    call_id: str = ""
     confidence: Literal["high", "medium", "low"] = "high"
     details: dict[str, Any] = Field(default_factory=dict)
+    category: Literal["observation", "hypothesis", "gap"] = "observation"
 
 
 class PromptPart(Record):
@@ -46,6 +48,24 @@ class PromptPart(Record):
     variables: list[str] = Field(default_factory=list)
     source: SourceRef | None = None
     is_static: bool = False
+
+
+class InputOption(Record):
+    value: Any
+    input_value: Any = None
+    conditions: list[str] = Field(default_factory=list)
+
+
+class RequestInput(Record):
+    field: str
+    choice_scope: Literal["unknown", "backend", "ui", "configuration", "candidates"] = "unknown"
+    origin: Literal["literal", "config", "request", "derived", "unresolved"] = "unresolved"
+    input_keys: list[str] = Field(default_factory=list)
+    completeness: Literal["finite", "partial", "freeform", "unknown"] = "unknown"
+    options: list[InputOption] = Field(default_factory=list)
+    default: Any = None
+    sources: list[SourceRef] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
 
 
 class CallSite(Record):
@@ -65,6 +85,9 @@ class CallSite(Record):
     loop_depth: int = 0
     callers: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+    inputs: list[RequestInput] = Field(default_factory=list)
+    resolution: Literal["reconstructed", "influence"] = "reconstructed"
+    reachability: Literal["possible", "may_reach"] = "possible"
 
 
 class RouteEdge(Record):
@@ -72,6 +95,8 @@ class RouteEdge(Record):
     target: str
     label: str = "calls"
     confidence: Literal["high", "medium", "low"] = "high"
+    input_keys: dict[str, list[str]] = Field(default_factory=dict)
+    value_kinds: dict[str, str] = Field(default_factory=dict)
 
 
 class Route(Record):
@@ -83,10 +108,11 @@ class Route(Record):
     findings: list[Finding] = Field(default_factory=list)
     unresolved: list[str] = Field(default_factory=list)
     confidence: Literal["high", "medium", "low"] = "high"
+    scope: Literal["production", "test", "development"] = "production"
 
 
 class ScanResult(Record):
-    schema_version: int = 1
+    schema_version: int = 2
     project_root: str
     scanned_at: str = Field(default_factory=now_iso)
     files_scanned: int = 0

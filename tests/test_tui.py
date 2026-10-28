@@ -3,11 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from textual.widgets import Button, DataTable, Input, TabbedContent, TextArea
+from textual.widgets import Button, DataTable, Input, Select, TabbedContent, TextArea
 
 from airoute.models import (
     CallSite,
     Finding,
+    RequestInput,
+    InputOption,
     PromptPart,
     Recipe,
     RecipeStep,
@@ -100,6 +102,42 @@ async def test_route_navigation_search_and_inspection(tmp_path: Path):
         await pilot.press("5")
         await pilot.pause()
         assert app.query_one("#inspector-tabs", TabbedContent).active == "findings"
+
+
+@pytest.mark.asyncio
+async def test_inputs_scope_and_gap_navigation_in_narrow_view(tmp_path: Path):
+    scan = make_scan(tmp_path)
+    scan.routes[1].scope = "test"
+    scan.routes[0].calls[0].inputs = [
+        RequestInput(
+            field="model",
+            origin="request",
+            input_keys=["choice"],
+            completeness="finite",
+            options=[
+                InputOption(input_value="fast", value="vendor/small"),
+                InputOption(input_value="deep", value="vendor/large"),
+            ],
+        )
+    ]
+    scan.routes[0].unresolved = ["Supply an explicit baseline model."]
+    state = tmp_path / "external"
+    app = AirouteApp(tmp_path, initial_scan=scan, state_dir=state)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        assert app.query_one("#route-table", DataTable).row_count == 1
+        await pilot.press("6")
+        await pilot.pause()
+        assert app.query_one("#inspector-tabs", TabbedContent).active == "inputs"
+        detail = app.query_one("#inputs-content", TextArea).text
+        assert "choice" in detail and "vendor/small" in detail and "vendor/large" in detail
+        await pilot.press("7")
+        await pilot.pause()
+        assert "explicit baseline" in app.query_one("#gaps-content", TextArea).text
+        app.query_one("#route-scope", Select).value = "test"
+        await pilot.pause()
+        assert app.selected_route.scope == "test"
+    assert not (tmp_path / ".airoute").exists()
 
 
 @pytest.mark.asyncio
@@ -382,3 +420,41 @@ def test_actual_demo_at_100_columns_honors_no_color(tmp_path: Path):
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(120, 38), (80, 24)])
+async def test_route_cursor_and_detail_keep_same_identity(tmp_path, size):
+    scan = make_scan(tmp_path)
+    third = scan.routes[1].model_copy(deep=True)
+    third.id, third.name, third.scope = "test-route", "test route", "test"
+    scan.routes.append(third)
+    app = AirouteApp(tmp_path, initial_scan=scan)
+    async with app.run_test(size=size) as pilot:
+        table = app.query_one("#route-table", DataTable)
+
+        def aligned():
+            row_key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+            assert row_key == app.selected_route.id
+
+        await pilot.pause()
+        aligned()
+        app.select_route(scan.routes[1])
+        await pilot.pause()
+        aligned()
+        table.focus()
+        await pilot.press("up")
+        await pilot.pause()
+        aligned()
+        await pilot.press("down")
+        await pilot.pause()
+        aligned()
+        app.query_one("#route-scope", Select).value = "test"
+        app.query_one("#route-search", Input).value = "test"
+        await pilot.pause()
+        aligned()
+        assert app.selected_route.id == "test-route"
+        app.query_one("#route-scope", Select).value = "production"
+        app.query_one("#route-search", Input).value = ""
+        await pilot.pause()
+        aligned()

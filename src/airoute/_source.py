@@ -17,13 +17,26 @@ SURROGATE = re.compile(r"[\ud800-\udfff]")
 UNICODE_KEY_COLLISION = "{{input.unicode_key_collision}}"
 
 
+def route_is_bounded(route: Any) -> bool:
+    prefixes = (
+        "Graph expansion bound reached",
+        "Graph call bound reached",
+        "Symbolic value bound reached",
+        "Recursive or deep wrapper path requires",
+        "Focused influence bound reached",
+        "Focused value-helper depth reached",
+    )
+    return any(
+        note.startswith(prefixes)
+        for note in [*route.unresolved, *(note for call in route.calls for note in call.unresolved)]
+    )
+
+
 def combine_surrogate_pairs(value: str) -> str:
     """Combine valid UTF-16 pairs without changing lone code units."""
     return SURROGATE_PAIR.sub(
         lambda match: chr(
-            0x10000
-            + ((ord(match[0][0]) - 0xD800) << 10)
-            + ord(match[0][1]) - 0xDC00
+            0x10000 + ((ord(match[0][0]) - 0xD800) << 10) + ord(match[0][1]) - 0xDC00
         ),
         value,
     )
@@ -91,19 +104,72 @@ def is_dynamic(value: Any) -> bool:
     if isinstance(value, str):
         return bool(TOKEN.search(value))
     if isinstance(value, dict):
+        if value.get("__airoute_value__"):
+            from airoute._values import materialize
+
+            return is_dynamic(materialize(value))
         return any(is_dynamic(v) for v in value.values())
     if isinstance(value, list):
         return any(is_dynamic(v) for v in value)
     return False
 
 
-def substitute(value: Any, bindings: dict[str, Any], outputs: dict[str, Any] | None = None) -> Any:
+def substitute(
+    value: Any,
+    bindings: dict[str, Any],
+    outputs: dict[str, Any] | None = None,
+    *,
+    _budget: list[int] | None = None,
+    _depth: int = 0,
+) -> Any:
     """Substitute symbolic arguments without eval, preserving exact typed values."""
     outputs = outputs or {}
+    _budget = [4096] if _budget is None else _budget
+    _budget[0] -= 1
+    if _budget[0] < 0 or _depth > 32:
+        return placeholder("value_bound")
+
+    def visit(item: Any) -> Any:
+        return substitute(item, bindings, outputs, _budget=_budget, _depth=_depth + 1)
+
     if isinstance(value, list):
-        return [substitute(x, bindings, outputs) for x in value]
+        return [visit(x) for x in value]
     if isinstance(value, dict):
-        return {k: substitute(v, bindings, outputs) for k, v in value.items()}
+        if "__airoute_value__" in value:
+            from airoute._values import TAG, raw, reduce_value
+
+            if value[TAG] == "get":
+                key = visit(value["key"])
+                container = value["container"]
+                resolved_container = isinstance(container, str)
+                # Project a known field before walking unrelated object fields.
+                # Large prompt/context fields must not erase a small model field.
+                if isinstance(container, str):
+                    container = visit(container)
+                base = raw(container)
+                if not is_dynamic(key) and (
+                    isinstance(base, dict)
+                    and TAG not in base
+                    or isinstance(base, list)
+                    and str(key).isdigit()
+                    and int(key) < len(base)
+                ):
+                    selected = reduce_value({**value, "container": container, "key": key})
+                    return selected if resolved_container else visit(selected)
+
+            if value["__airoute_value__"] == "function":
+                return {
+                    **value,
+                    "captures": {
+                        name: substitute(item, bindings, outputs)
+                        for name, item in value.get("captures", {}).items()
+                    },
+                }
+            if _depth > 16:
+                return placeholder("value_bound")
+            result = {k: visit(v) for k, v in value.items()}
+            return placeholder("value_bound") if _budget[0] < 0 else reduce_value(result)
+        return {k: visit(v) for k, v in value.items()}
     if not isinstance(value, str):
         return value
 
@@ -124,31 +190,51 @@ def substitute(value: Any, bindings: dict[str, Any], outputs: dict[str, Any] | N
             return current
         parts = token.split(".")
         if len(parts) > 2 and parts[1] in outputs:
-            return outputs[parts[1]]
+            current = outputs[parts[1]]
+            for part in parts[3:]:
+                from airoute._values import operation, reduce_value
+
+                current = reduce_value(operation("get", container=current, key=part))
+            return current
         return "{{" + token + "}}"
 
     match = TOKEN.fullmatch(value)
     if match:
         return lookup(match.group(1))
 
-    def replacement(m: re.Match[str]) -> str:
-        resolved = lookup(m.group(1))
-        return resolved if isinstance(resolved, str) else str(resolved)
+    matches = list(TOKEN.finditer(value))
+    if not matches:
+        return value
+    from airoute._values import operation, reduce_value
 
-    return TOKEN.sub(replacement, value)
+    parts = []
+    stop = 0
+    for match in matches:
+        parts.extend(
+            [
+                value[stop : match.start()],
+                {"value": lookup(match.group(1)), "spec": "", "conversion": ""},
+            ]
+        )
+        stop = match.end()
+    parts.append(value[stop:])
+    return reduce_value(operation("interpolate", parts=parts))
 
 
 def sink_kind(callee: str, request: dict[str, Any], url: str = "") -> tuple[str, str] | None:
     """Recognize explicit SDK/HTTP AI interfaces, avoiding generic .invoke guesses."""
     name = callee.lower()
     endpoint = str(url).lower()
+    http = name.endswith((".post", ".stream")) or name in {"fetch", "axios"}
     if any(
         name.endswith(x) for x in [".images.generate", ".images.edit", ".images.create_variation"]
-    ) or any(x in endpoint for x in ["/images", "/image/generation"]):
+    ) or (http and any(x in endpoint for x in ["/images", "/image/generation"])):
         return "image", "openai-compatible"
-    if "decisions" in name or "/decisions" in endpoint:
+    if name.endswith(".decisions.create") or (http and "/decisions" in endpoint):
         return "decision", "openrouter"
-    if "embeddings" in name or "/embeddings" in endpoint or name.endswith(".embedcontent"):
+    if name.endswith((".embeddings.create", ".embedcontent", ".embed_content")) or (
+        http and "/embeddings" in endpoint
+    ):
         return "embedding", "openai-compatible"
     if name.endswith(".rerank") or "/rerank" in endpoint:
         return "rerank", "unknown"
