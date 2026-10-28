@@ -500,7 +500,11 @@ def parse_javascript(path: Path, root: Path, source: str) -> dict[str, Any]:
         if tree.root_node.has_error
         else []
     )
+    from airoute._javascript_components import JavascriptComponents
+
+    components = JavascriptComponents(relative, tree, raw, _decode_string).collect()
     return {
+        **components,
         "language": "typescript" if path.suffix in {".ts", ".tsx"} else "javascript",
         "functions": functions,
         "imports": imports,

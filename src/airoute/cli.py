@@ -81,7 +81,7 @@ def _scan(
     store = ProjectStore(path, state_dir)
     if not refresh:
         previous = store.load_scan()
-        if previous is not None and previous.schema_version >= 5:
+        if previous is not None and previous.schema_version >= 7:
             return previous
     from airoute.scanner import scan_project
 
@@ -178,7 +178,7 @@ def print_scan(scan: ScanResult, scope: str = "all") -> None:
     console.print(table)
     components = [c for c in scan.prompt_components if scope == "all" or c.scope == scope]
     console.print(Text(
-        f"Source prompt components: {len(components)} definitions/templates (overlapping, not additive). "
+        f"Source prompt components: {len(components)} records (fragments, data and order; overlapping, not additive). "
         "Use airoute prompts for sources and sizes; --full for text.", style="dim"
     ))
     for finding in [

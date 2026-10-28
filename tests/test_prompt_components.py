@@ -377,7 +377,7 @@ def genuine():
     assert warm.files_cached == cold.files_scanned == 4
     assert warm.prompt_components == cold.prompt_components
     cache = json.loads((state / "cache.json").read_text())
-    assert cache["version"] == 19
+    assert cache["version"] == 21
     initializers = cache["files"]["rules.py"]["data"]["global_name_initializers"]
     assert initializers == {"ALIAS": "RULES"}
     store = ProjectStore(tmp_path, state)
@@ -403,7 +403,7 @@ def genuine():
     )
     assert result.exit_code == 0, result.output
     assert any(c["template"] == "{{input.RULES}}" for c in json.loads(result.output))
-    assert store.load_scan().schema_version == 5
+    assert store.load_scan().schema_version == 7
 
 
 def test_oversized_optional_schema_number_keeps_provider_and_normal_schema(tmp_path):

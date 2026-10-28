@@ -29,6 +29,7 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
             for alias in statement.names:
                 imports[alias.asname or alias.name] = module + "." + alias.name
     dependencies: dict[str, str] = {}
+    prompts.imports = imports
     functions: list[dict[str, Any]] = []
     paths: dict[str, Path] = {}
     module_global_names: set[str] = set()
@@ -1016,10 +1017,16 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
             }
         )
     prompts.finish()
+    from airoute._catalog_assets import catalog_assets
+
+    catalog_assets(prompts, path, root, dependencies)
+    component_exports = prompts.exported_helpers()
     return {
         "language": "python",
         "prompt_components": list(prompts.components.values()),
         "prompt_component_bound": prompts.bounded,
+        "component_exports": component_exports,
+        "component_imports": {alias: name.rsplit(".", 1) for alias, name in imports.items() if "." in name},
         "functions": functions,
         "imports": imports,
         "globals": globals_,

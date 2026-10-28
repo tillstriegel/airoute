@@ -50,18 +50,31 @@ class PromptPart(Record):
     is_static: bool = False
 
 
+class PromptOrder(Record):
+    source: SourceRef
+    operation: str
+    unit: Literal["messages", "text_blocks", "text", "unknown"] = "unknown"
+    target: str = ""
+    index_expression: str = ""
+    relative_position: str = ""
+    sequence: list[str] = Field(default_factory=list)
+    conditions: list[str] = Field(default_factory=list)
+    evidence: list[str] = Field(default_factory=list)
+
+
 class PromptUse(Record):
     source: SourceRef
     conditions: list[str] = Field(default_factory=list)
     operation: str = "source declaration; usage unconfirmed"
     route_ids: list[str] = Field(default_factory=list)
+    order: list[PromptOrder] = Field(default_factory=list)
 
 
 class PromptComponent(Record):
     id: str
     kind: Literal[
         "instruction", "message", "instruction_template", "prompt_template", "context_template",
-        "tool_schema", "tool_description", "parameter_description", "source_fragment",
+        "tool_schema", "tool_description", "parameter_description", "source_fragment", "source_order", "catalog_data",
     ]
     role: str = ""
     template: str
@@ -138,7 +151,7 @@ class Route(Record):
 
 
 class ScanResult(Record):
-    schema_version: int = 5
+    schema_version: int = 7
     project_root: str
     scanned_at: str = Field(default_factory=now_iso)
     files_scanned: int = 0

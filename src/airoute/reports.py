@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+from airoute._prompt_order import order_text
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ def render_markdown(
     ]
     component_lines = [
         "## Source prompt components", "",
-        f"{len(scan.prompt_components)} source definitions/templates. Retained character counts are not token counts. "
+        f"{len(scan.prompt_components)} source records. Retained character counts are not token counts. "
         "Fragments, alternatives and serialized schemas overlap; do not sum them. "
         "Construction paths show source reachability, not confirmed payload membership or traffic.", "",
         "| Chars | Kind / role | Source | Construction paths |",
@@ -143,7 +144,7 @@ def render_markdown(
                             f"{c.char_count} retained chars · {'static' if c.is_static else 'placeholders'} · "
                             f"Composition: {_md(c.composition or 'may overlap other templates')}", ""]
         for use in c.uses:
-            component_lines += [f"- {_md(use.source.file)}:{use.source.line} · {_md(use.operation)} · "
+            component_lines += [f"- {_md(use.source.file)}:{use.source.line} · {_md(use.operation + ('; Order: ' + order_text(use.order) if use.order else ''))} · "
                                 f"Conditions: {_md(' and '.join(use.conditions) or 'not established')} · "
                                 f"Routes: {_md(', '.join(use.route_ids) or 'usage unconfirmed')}"]
         if c.extraction == "source_scaffold":
@@ -409,7 +410,7 @@ def render_html(
             f'<td>{esc(ref)}</td><td>{len(paths) if paths else "usage unconfirmed"}</td></tr>'
         )
         uses = "".join(
-            f"<li>{esc(use.source.file)}:{use.source.line} · {esc(use.operation)} · "
+            f"<li>{esc(use.source.file)}:{use.source.line} · {esc(use.operation + ('; Order: ' + order_text(use.order) if use.order else ''))} · "
             f"Conditions: {esc(' and '.join(use.conditions) or 'not established')} · "
             f"Routes: {esc(', '.join(use.route_ids) or 'usage unconfirmed')}</li>"
             for use in c.uses
@@ -421,7 +422,7 @@ def render_html(
             f'<ul>{uses}</ul><pre>{esc(c.template)}</pre></details>'
         )
     component_html = (
-        f'<p>{len(scan.prompt_components)} source definitions/templates. Retained characters, not tokens. '
+        f'<p>{len(scan.prompt_components)} source records. Retained characters, not tokens. '
         'Fragments, alternatives and serialized schemas overlap; do not sum. '
         'Construction paths do not prove payload membership or traffic.</p>'
         '<div class="table-wrap"><table><thead><tr><th>Chars</th><th>Kind / role</th><th>Source</th><th>Construction paths</th></tr></thead><tbody>'

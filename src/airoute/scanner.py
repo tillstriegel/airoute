@@ -40,7 +40,7 @@ from airoute._values import (
     sourced,
 )
 
-CACHE_VERSION = 19
+CACHE_VERSION = 21
 MAX_ROUTE_EXPANSIONS = 512
 MAX_ROUTE_CALLS = 256
 

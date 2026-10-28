@@ -19,6 +19,7 @@ from airoute._source import (
 )
 from airoute._values import TAG, materialize, raw, sourced
 from airoute.models import PromptComponent
+from airoute._fragment_parts import bind_parts, render_parts
 
 INSTRUCTION_NAME = re.compile(
     r"(?:SYSTEM.*(?:MESSAGE|PROMPT)|RUNTIME_CONTEXT.*TEMPLATE|CONTEXT_MESSAGE|(?:^|_)(?:PROMPT|INSTRUCTIONS?|GUIDANCE)(?:$|_))",
@@ -67,6 +68,7 @@ class PromptCollector:
         self.parents: dict[int, ast.AST] = {}
         self.bounded = False
         self.semantic_helpers: set[str] = set()
+        self.semantic_functions: set[str] = set()
         self.shadowed: dict[str, set[str]] = {}
         self.symbols: dict[int, str] = {}
         self.binding_text: dict[int, str] = {}
@@ -77,6 +79,9 @@ class PromptCollector:
         self.mutations: dict[tuple[str, str], list[ast.AST]] = {}
         self.source_budget = 40_000
         self.source_seen: set[tuple] = set()
+        self.source_active: set[tuple] = set()
+        self.imports = {}
+        self.invalidated = set()
 
         remaining = 100_000
 
@@ -109,6 +114,9 @@ class PromptCollector:
                         self.shadowed.setdefault(symbol, set()).add(target.id)
                     elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
                         self.mutations.setdefault((symbol, target.value.id), []).append(node.value)
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                self.invalidated.add((symbol, node.target.id))
+                self.shadowed.setdefault(symbol, set()).add(node.target.id)
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
                 if node.func.attr in {"append", "extend", "insert"} and isinstance(
                     node.func.value, ast.Name
@@ -124,9 +132,18 @@ class PromptCollector:
             self.node_conditions[id(node)] = list(conditions)
             if isinstance(node, ast.Return) and node.value is not None:
                 self.returns.setdefault(symbol, []).append(node.value)
+            continuations = {}
+            for _, statements in ast.iter_fields(node):
+                if not isinstance(statements, list) or not statements or not all(isinstance(s, ast.stmt) for s in statements):
+                    continue
+                guards = []
+                for statement in statements:
+                    continuations[id(statement)] = list(guards)
+                    if isinstance(statement, ast.If) and not statement.orelse and len(statement.body) == 1 and isinstance(statement.body[0], ast.Return):
+                        guards.append("not (" + ast.unparse(statement.test)[:300] + ")")
             for child in ast.iter_child_nodes(node):
                 self.parents[id(child)] = node
-                branch = conditions
+                branch = (*conditions, *continuations.get(id(child), []))
                 if isinstance(node, ast.If):
                     if child in node.body:
                         branch = (*conditions, ast.unparse(node.test)[:300])
@@ -141,6 +158,9 @@ class PromptCollector:
                 index(child, symbol, depth + 1, branch)
 
         index(tree)
+        from airoute._prompt_order import python_order
+
+        self.order_events = python_order(self)
         helper_budget = 100_000
         for number, node in enumerate(ast.walk(tree)):
             if number >= 100_000:
@@ -191,6 +211,15 @@ class PromptCollector:
 
     def ref(self, node, symbol):
         return {"file": self.file, "line": node.lineno, "symbol": symbol}
+
+    def order_for(self, node):
+        for _ in range(10):
+            if node is None or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                break
+            if id(node) in self.order_events:
+                return self.order_events[id(node)]
+            node = self.parents.get(id(node))
+        return []
 
     def within_bound(self, value):
         fits = _value_fits(value)
@@ -290,6 +319,11 @@ class PromptCollector:
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             left, right = read(node.left), read(node.right)
             return retain(left[0] + right[0], left[1] + right[1])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            parts = self.helper_parts(node, symbol)
+            text, literal_chars, bounded = render_parts(parts)
+            self.bounded |= bounded
+            return text, literal_chars
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
             if node.func.attr in {"strip", "lstrip", "rstrip"}:
                 text, literal_chars = read(node.func.value)
@@ -313,7 +347,102 @@ class PromptCollector:
                         pass
         return _source_hole(node), 0
 
+    def helper_parts(self, node, symbol, parameters=(), seen=()):
+        """Read a small string-return wrapper, with syntax-proven parameter slots."""
+        if node is None:
+            return []
+        self.source_budget -= 1
+        if id(node) in seen:
+            return [{"hole":"recursive_helper"}]
+        if self.source_budget < 0 or len(seen) > 16:
+            self.bounded = True
+            return [{"hole":"helper_bound"}]
+        seen = (*seen, id(node))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if len(node.value) > MAX_TEXT:
+                self.bounded = True
+                return [node.value[:MAX_TEXT], {"hole":"source_text_bound"}]
+            return [node.value]
+        if isinstance(node, ast.Constant):
+            return [{"hole":"non_string_literal"}]
+        if isinstance(node, ast.Name):
+            definitions = self.source_definitions(node.id, symbol)
+            if definitions and len(definitions) == 1:
+                target = definitions[0]
+                return self.helper_parts(target, self.symbols[id(target)], parameters, seen)
+            if definitions is None and node.id in parameters and (symbol, node.id) not in self.invalidated:
+                return [{"parameter":node.id}]
+            if definitions == [] and node.id in self.imports:
+                return [{"binding":node.id}]
+        if isinstance(node, ast.JoinedStr):
+            parts = []
+            for child in node.values:
+                if isinstance(child, ast.Constant):
+                    parts.append(child.value[:MAX_TEXT])
+                elif isinstance(child.value, ast.Name) and child.conversion == -1 and child.format_spec is None:
+                    parts.extend(self.helper_parts(child.value, symbol, parameters, seen))
+                else:
+                    parts.append(self.helper_hole(child.value))
+            return parts
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return self.helper_parts(node.left, symbol, parameters, seen) + self.helper_parts(node.right, symbol, parameters, seen)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            target = self.local_function(node.func.id, symbol)
+            imported = self.source_definitions(node.func.id, symbol) == [] and node.func.id in self.imports
+            returned = self.returns.get(target, [])
+            if target and (len(returned) != 1 or not isinstance(returned[0], (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Name))):
+                target = None
+            if target or imported:
+                args = [] if any(isinstance(arg, ast.Starred) for arg in node.args) else [self.helper_parts(arg, symbol, parameters, seen) for arg in node.args[:32]]
+                keywords = {kw.arg:self.helper_parts(kw.value, symbol, parameters, seen) for kw in node.keywords if kw.arg}
+            if target:
+                function = self.functions[target]
+                names = [arg.arg for arg in function.args.posonlyargs + function.args.args + function.args.kwonlyargs]
+                values = dict(zip(names, args))
+                values.update({kw.arg:self.helper_parts(kw.value, symbol, parameters, seen) for kw in node.keywords if kw.arg in names})
+                return bind_parts(self.helper_parts(self.returns[target][0], target, names, seen), values)
+            if imported:
+                return [{"call":node.func.id, "arguments":args, "keywords":keywords}]
+        return [self.helper_hole(node)]
+
+    def helper_hole(self, node):
+        try:
+            label = ast.unparse(node)
+        except (ValueError, OverflowError, RecursionError):
+            self.bounded = True
+            label = "source_expression_bound"
+        return {"hole":redact(label)[:80]}
+
+    def exported_helpers(self):
+        exports = {}
+        for (owner, name), values in self.definitions.items():
+            if owner != "<module>" or len(values) != 1 or len(exports) >= 128:
+                continue
+            node = values[0]
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) or isinstance(node, (ast.JoinedStr, ast.Name, ast.BinOp)):
+                definition = self.definition(node, owner)
+                exports[name] = {"parts":self.helper_parts(node, owner), "source":self.ref(definition, self.symbols.get(id(definition), owner))}
+        for name, function in self.functions.items():
+            if "." in name or len(exports) >= 256 or self.local_function(name, "<module>") != name:
+                continue
+            returns = self.returns.get(name, [])
+            if len(returns) != 1 or not (isinstance(returns[0], ast.Constant) and isinstance(returns[0].value, str) or isinstance(returns[0], (ast.JoinedStr, ast.BinOp))):
+                continue
+            names = [arg.arg for arg in function.args.posonlyargs + function.args.args + function.args.kwonlyargs]
+            exports[name] = {"parameters":names, "parts":self.helper_parts(returns[0], name, names), "source":self.ref(returns[0], name), "conditions":self.node_conditions.get(id(returns[0]), [])}
+        return exports
+
     def discover(self, node, symbol, role, conditions=(), depth=0, use=None):
+        key = (id(node), role)
+        if key in self.source_active:
+            return
+        self.source_active.add(key)
+        try:
+            self._discover(node, symbol, role, conditions, depth, use)
+        finally:
+            self.source_active.remove(key)
+
+    def _discover(self, node, symbol, role, conditions=(), depth=0, use=None):
         """Retain fragments only downstream of a semantic message/helper source."""
         use = use or self.ref(node, symbol)
         key = (id(node), role, tuple(conditions), use["line"], use["symbol"])
@@ -321,10 +450,12 @@ class PromptCollector:
             return
         self.source_seen.add(key)
         self.source_budget -= 1
+        scope = self.node_scopes.get(id(node), symbol)
+        if isinstance(node, ast.Name) and (self.scoped_runtime_name(node) or self.source_definitions(node.id, scope) is None):
+            return
         if depth > 12 or self.source_budget < 0:
             self.bounded = True
             return
-        scope = self.node_scopes.get(id(node), symbol)
         branch = list(dict.fromkeys([*conditions, *self.node_conditions.get(id(node), [])]))
 
         def visit(child, owner=scope):
@@ -337,7 +468,8 @@ class PromptCollector:
             if definitions is None:
                 return
             for definition in definitions:
-                visit(definition)
+                # A lexical alias is the same expression, not another transform.
+                self.discover(definition, self.symbols[id(definition)], role, branch, depth, use)
             for mutation in self.mutations.get((scope, node.id), []):
                 visit(mutation)
             target = self.local_function(node.id, scope)
@@ -352,6 +484,7 @@ class PromptCollector:
                 else None
             )
             if target:
+                self.semantic_functions.add(target)
                 for returned in self.returns.get(target, []):
                     visit(returned, target)
             # Arguments of tool-result transforms can carry appended guidance.
@@ -450,6 +583,10 @@ class PromptCollector:
         if not isinstance(value, str) or not value:
             return ""
         definition = self.definition(node, symbol, text=value)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            target = self.local_function(node.func.id, symbol)
+            if target and len(self.returns.get(target, [])) == 1:
+                definition = self.returns[target][0]
         if isinstance(node, ast.Name) and (
             self.source_definitions(node.id, symbol) is None or self.scoped_runtime_name(node)
         ):
@@ -474,7 +611,7 @@ class PromptCollector:
             value = value[:MAX_TEXT]
         if source_only is not None:
             source_only = min(source_only, len(TOKEN.sub("", value)))
-        ref = self.ref(definition, self.symbols.get(id(definition), symbol))
+        ref = self.ref(definition, self.symbols.get(id(definition), self.node_scopes.get(id(definition), symbol)))
         if id(definition) in self.assets:
             ref = {"file": self.assets[id(definition)], "line": 1}
         elif isinstance(symbolic, dict) and symbolic.get(TAG) == "source":
@@ -495,6 +632,7 @@ class PromptCollector:
             source=self.ref(node, symbol),
             conditions=list(conditions),
             operation=operation or self.operation(node),
+            order=self.order_for(node),
         )
         if unicode_issue:
             use["operation"] += "; Unicode escaped; source review required"
@@ -536,6 +674,8 @@ class PromptCollector:
                 _shadowed=sorted(shadowed),
                 _references=sorted(references),
             )
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and kind in {"instruction", "message", "source_fragment"}:
+                self.components[identity]["_parts"] = self.helper_parts(node, symbol)
         else:
             self.bounded = True
         return identity
@@ -677,6 +817,13 @@ class PromptCollector:
                     self.discover(node, symbol, "", conditions)
 
     def finish(self):
+        for records in self.order_events.values():
+            if len(self.components) >= MAX_COMPONENTS:
+                self.bounded = True
+                break
+            source = records[0]["source"]
+            identity = stable_id(source, records, prefix="prompt_order")
+            self.components[identity] = dict(id=identity, kind="source_order", template="", source=source, char_count=0, uses=[dict(source=source, operation="source assembly; runtime inclusion unconfirmed", order=records)])
         # Serialized content blocks and tool-result callbacks are semantic sources,
         # even when their returned containers cannot be reconstructed.
         seen = set()
@@ -706,7 +853,7 @@ class PromptCollector:
         name = ast.unparse(node.func).lower()
         # Injection helpers are a semantic use even if the history is unknown.
         if "inject" in name and ("system" in name or "instruction" in name) and len(args) > 1:
-            self.add(
+            identity = self.add(
                 node.args[1],
                 args[1],
                 symbol,
@@ -715,6 +862,11 @@ class PromptCollector:
                 "system",
                 operation="injection helper argument; insertion order requires source review",
             )
+            if isinstance(node.func, ast.Name) and identity in self.components:
+                target = self.local_function(node.func.id, symbol)
+                orders = [record for records in self.order_events.values() for record in records if record["source"]["symbol"] == target]
+                if orders:
+                    self.components[identity]["uses"][-1]["order"] = orders
 
     def request(self, node, request, symbol, conditions):
         nodes = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
@@ -790,6 +942,79 @@ def build_components(parsed, routes):
 
     modules = {_module(file): file for file in parsed}
 
+    def component_target(file, module):
+        if file.endswith(".py") and module.startswith(".") and "/" not in module:
+            dots = len(module) - len(module.lstrip("."))
+            parts = list(Path(file).parent.parts)
+            if dots > len(parts) + 1:
+                return None
+            return modules.get(".".join(parts[:len(parts) - dots + 1] + module.lstrip(".").split(".")))
+        if not file.endswith(".py") and not module.startswith("."):
+            return None
+        if module.startswith("."):
+            parts = list(Path(file).parent.parts)
+            for part in module.split("/"):
+                if part == "..":
+                    if not parts:
+                        return None
+                    parts.pop()
+                elif part not in {".", ""}:
+                    parts.append(part)
+            stem = "/".join(parts)
+            for candidate in [stem, *(stem + ext for ext in (".js", ".ts", ".tsx", "/index.js", "/index.ts"))]:
+                if candidate in parsed:
+                    return candidate
+            return None
+        return modules.get(module)
+
+    def exported(file, name, seen=()):
+        if len(seen) >= 8 or (file, name) in seen:
+            return None
+        entry = parsed[file].get("component_exports", {}).get(name)
+        if entry and "local" in entry:
+            return exported(file, entry["local"], (*seen, (file, name)))
+        if entry and "reexport" in entry:
+            module, alias = entry["reexport"]
+            target = component_target(file, module)
+            return exported(target, alias, (*seen, (file, name))) if target else None
+        return (file, entry) if entry else None
+
+    def resolved_parts(file, parts, seen=(), conditions=None):
+        conditions = [] if conditions is None else conditions
+        result, origin = [], None
+        for part in parts[:4096]:
+            if not isinstance(part, dict) or not ("binding" in part or "call" in part):
+                result.append(part)
+                continue
+            name = part.get("binding", part.get("call"))
+            imported_name = parsed[file].get("component_imports", {}).get(name)
+            found = None
+            if imported_name and len(seen) < 8 and (file, name) not in seen:
+                module, alias = imported_name
+                target = component_target(file, module)
+                found = exported(target, alias) if target else None
+            if found:
+                target, entry = found
+                conditions.extend(f"helper source condition in {target}: {c}" for c in entry.get("conditions", []) if c not in conditions)
+                body = entry.get("parts", [])
+                if "call" in part and "parameters" in entry:
+                    arguments = {p: resolved_parts(file, a, (*seen, (file, name)))[0] for p, a in zip(entry["parameters"], part.get("arguments", []))}
+                    arguments.update({p:resolved_parts(file, a, (*seen, (file, name)))[0] for p, a in part.get("keywords", {}).items() if p in entry["parameters"]})
+                    body = bind_parts(body, arguments)
+                elif "parameters" in entry:
+                    result.append({"hole": name})
+                    continue
+                body, _ = resolved_parts(target, body, (*seen, (file, name)), conditions)
+                result.extend(body)
+                if len(parts) == 1:
+                    origin = entry.get("source")
+            else:
+                result.append({"hole": name})
+            if len(result) > 4096:
+                parsed[file]["prompt_component_bound"] = True
+                return [{"hole":"import_parts_bound"}], None
+        return result, origin
+
     def imported(file, alias, seen=()):
         if len(seen) >= 8 or (file, alias) in seen:
             return None
@@ -832,6 +1057,22 @@ def build_components(parsed, routes):
     for file, data in parsed.items():
         for value in data.get("prompt_components", []):
             value = dict(value)
+            parts = value.pop("_parts", None)
+            if parts is not None:
+                helper_conditions = []
+                parts, origin = resolved_parts(file, parts, conditions=helper_conditions)
+                for use in value["uses"]:
+                    use["conditions"] = list(dict.fromkeys([*use.get("conditions", []), *helper_conditions]))
+                text, literals, bounded = render_parts(parts)
+                if bounded:
+                    data["prompt_component_bound"] = True
+                retained = value.get("literal_char_count")
+                retained = retained if retained is not None else len(TOKEN.sub("", value["template"]))
+                if literals >= retained:
+                    value.update(template=text, literal_char_count=literals, char_count=len(text), is_static=not is_dynamic(text), variables=sorted(set(TOKEN.findall(text))))
+                    if origin:
+                        value["source"] = origin
+                    value["id"] = stable_id(value["id"], value["source"], text, prefix="prompt")
             symbolic = value.pop("_symbolic", None)
             shadowed = value.pop("_shadowed", [])
             references = value.pop("_references", [])
@@ -891,6 +1132,7 @@ def component_rank(component):
 
 
 def component_text(components, route_id=None):
+    from airoute._prompt_order import order_text
     selected = [
         c for c in components if route_id is None or any(route_id in u.route_ids for u in c.uses)
     ]
@@ -924,5 +1166,7 @@ def component_text(components, route_id=None):
                 f"conditions: {' and '.join(use.conditions) or 'not established'}; "
                 f"routes: {', '.join(use.route_ids) or 'usage unconfirmed'}"
             )
+            if use.order:
+                lines.append("    Order: " + order_text(use.order))
         lines += [c.template, ""]
     return "\n".join(lines)
