@@ -33,6 +33,7 @@ def _scoped(scan: ScanResult, scope: str) -> ScanResult:
     return scan.model_copy(
         update={
             "routes": routes,
+            "prompt_components": [c for c in scan.prompt_components if scope == "all" or c.scope == scope],
             "coverage": {
                 **scan.coverage,
                 "bounded_routes": sum(route_is_bounded(route) for route in routes),
@@ -122,6 +123,34 @@ def render_markdown(
         "## Prioritized findings",
         "",
     ]
+    component_lines = [
+        "## Source prompt components", "",
+        f"{len(scan.prompt_components)} source definitions/templates. Retained character counts are not token counts. "
+        "Fragments, alternatives and serialized schemas overlap; do not sum them. "
+        "Construction paths show source reachability, not confirmed payload membership or traffic.", "",
+        "| Chars | Kind / role | Source | Construction paths |",
+        "| --- | --- | --- | --- |",
+    ]
+    for c in scan.prompt_components:
+        paths = {rid for use in c.uses for rid in use.route_ids}
+        size = str(c.char_count) + (f" ({c.literal_char_count} literal)" if c.extraction == "source_scaffold" else "")
+        component_lines.append(
+            f"| {size} | {_md(c.kind)} / {_md(c.role or 'tool/template')} | "
+            f"{_md(c.source.file)}:{c.source.line} | {len(paths) if paths else 'usage unconfirmed'} |"
+        )
+    for c in scan.prompt_components:
+        component_lines += ["", f"### {_md(c.kind)} · {_md(c.source.file)}:{c.source.line}", "",
+                            f"{c.char_count} retained chars · {'static' if c.is_static else 'placeholders'} · "
+                            f"Composition: {_md(c.composition or 'may overlap other templates')}", ""]
+        for use in c.uses:
+            component_lines += [f"- {_md(use.source.file)}:{use.source.line} · {_md(use.operation)} · "
+                                f"Conditions: {_md(' and '.join(use.conditions) or 'not established')} · "
+                                f"Routes: {_md(', '.join(use.route_ids) or 'usage unconfirmed')}"]
+        if c.extraction == "source_scaffold":
+            component_lines += [f"Source scaffold: {c.literal_char_count} known literal chars. Holes and retained template length are not runtime payload sizes."]
+        # HTML escaping inside a pre block also protects source containing fence markers.
+        component_lines += ["", "<pre>" + html.escape(c.template) + "</pre>", ""]
+    lines[lines.index("## Prioritized findings"):lines.index("## Prioritized findings")] = component_lines
     if not findings:
         lines.append(
             "No supported rules produced findings. Check discovery coverage and unresolved behavior before concluding the application is efficient."
@@ -369,6 +398,35 @@ def render_html(
             f'<article class="experiment"><div class="meta">{label} · {esc(run.status)}</div><h3>{esc(run.recipe_name)}</h3><div class="metrics">{cells}</div>{comparison_html}<ul>{warnings}</ul></article>'
         )
     coverage = esc(json.dumps(scan.coverage, indent=2, ensure_ascii=False))
+    component_rows = []
+    component_details = []
+    for c in scan.prompt_components:
+        paths = {rid for use in c.uses for rid in use.route_ids}
+        ref = f"{c.source.file}:{c.source.line}"
+        size = str(c.char_count) + (f" ({c.literal_char_count} literal)" if c.extraction == "source_scaffold" else "")
+        component_rows.append(
+            f'<tr><td>{esc(size)}</td><td><a href="#{esc(c.id)}">{esc(c.kind)} / {esc(c.role or "tool/template")}</a></td>'
+            f'<td>{esc(ref)}</td><td>{len(paths) if paths else "usage unconfirmed"}</td></tr>'
+        )
+        uses = "".join(
+            f"<li>{esc(use.source.file)}:{use.source.line} · {esc(use.operation)} · "
+            f"Conditions: {esc(' and '.join(use.conditions) or 'not established')} · "
+            f"Routes: {esc(', '.join(use.route_ids) or 'usage unconfirmed')}</li>"
+            for use in c.uses
+        )
+        component_details.append(
+            f'<details id="{esc(c.id)}"><summary>{esc(c.kind)} · {c.char_count} chars · {esc(ref)}</summary>'
+            f'<p>{"static" if c.is_static else "placeholders"} · Composition: {esc(c.composition or "may overlap other templates")}</p>'
+            f'<p>{esc(c.extraction)} · Known literal chars: {esc(c.literal_char_count if c.literal_char_count is not None else "not separately measured")}. Holes and retained template length are not runtime payload sizes.</p>'
+            f'<ul>{uses}</ul><pre>{esc(c.template)}</pre></details>'
+        )
+    component_html = (
+        f'<p>{len(scan.prompt_components)} source definitions/templates. Retained characters, not tokens. '
+        'Fragments, alternatives and serialized schemas overlap; do not sum. '
+        'Construction paths do not prove payload membership or traffic.</p>'
+        '<div class="table-wrap"><table><thead><tr><th>Chars</th><th>Kind / role</th><th>Source</th><th>Construction paths</th></tr></thead><tbody>'
+        + "".join(component_rows) + '</tbody></table></div>' + "".join(component_details)
+    )
     warnings = "".join(f"<li>{esc(w)}</li>" for w in scan.warnings)
     template = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>airoute · AI efficiency report</title>
@@ -378,10 +436,11 @@ def render_html(
 </style></head><body><main><header><div class="brand">airoute / evidence report</div><h1>Follow the cost<br>of intelligence.</h1><div class="sub">__PROJECT__<br>__DATE__</div><div class="stats"><div><strong>__ROUTES__</strong><span>AI routes</span></div><div><strong>__FINDINGS__</strong><span>findings</span></div><div><strong>__FILES__</strong><span>source files</span></div><div><strong>__RUNS__</strong><span>experiment records</span></div></div></header>
 <p class="sub">__DIGEST__</p><h2>What to improve</h2><p class="sub">Code evidence shows structure. Estimates are hypotheses. Measurements apply to the tested fixtures. Quality is unverified until suitable checks pass.</p>
 <div class="filters" role="group" aria-label="Filter findings"><button aria-pressed="true" data-filter="all">All findings</button><button aria-pressed="false" data-filter="high">High</button><button aria-pressed="false" data-filter="medium">Medium</button><button aria-pressed="false" data-filter="low">Low</button><button aria-pressed="false" data-filter="info">Info</button></div>
-<section id="findings">__FINDING_ITEMS__</section><h2>Analysis gaps</h2>__GAP_ITEMS__<h2>Route inventory</h2>__ROUTE_ITEMS__<h2>Experiments</h2>__EXPERIMENT_ITEMS__<h2>Coverage &amp; limits</h2><pre>__COVERAGE__</pre><ul>__WARNINGS__</ul><footer>Generated by airoute. No production savings are implied without a representative workload and verified quality. Unavailable telemetry is never silently treated as zero.</footer></main>
+<section id="findings">__FINDING_ITEMS__</section><h2>Source prompt components</h2>__COMPONENTS__<h2>Analysis gaps</h2>__GAP_ITEMS__<h2>Route inventory</h2>__ROUTE_ITEMS__<h2>Experiments</h2>__EXPERIMENT_ITEMS__<h2>Coverage &amp; limits</h2><pre>__COVERAGE__</pre><ul>__WARNINGS__</ul><footer>Generated by airoute. No production savings are implied without a representative workload and verified quality. Unavailable telemetry is never silently treated as zero.</footer></main>
 <script>document.querySelectorAll('[data-filter]').forEach(function(b){b.addEventListener('click',function(){document.querySelectorAll('[data-filter]').forEach(function(x){x.setAttribute('aria-pressed',String(x===b))});document.querySelectorAll('.finding').forEach(function(x){x.hidden=b.dataset.filter!=='all'&&x.dataset.severity!==b.dataset.filter})})});</script></body></html>"""
     values = {
         "PROJECT": esc(scan.project_root),
+        "COMPONENTS": component_html,
         "DATE": esc(scan.scanned_at),
         "ROUTES": str(len(scan.routes)),
         "FINDINGS": str(summary["issues"]),

@@ -81,7 +81,7 @@ def _scan(
     store = ProjectStore(path, state_dir)
     if not refresh:
         previous = store.load_scan()
-        if previous is not None and previous.schema_version >= 2:
+        if previous is not None and previous.schema_version >= 5:
             return previous
     from airoute.scanner import scan_project
 
@@ -176,6 +176,11 @@ def print_scan(scan: ScanResult, scope: str = "all") -> None:
             Text(f"{route.entrypoint.file}:{route.entrypoint.line}"),
         )
     console.print(table)
+    components = [c for c in scan.prompt_components if scope == "all" or c.scope == scope]
+    console.print(Text(
+        f"Source prompt components: {len(components)} definitions/templates (overlapping, not additive). "
+        "Use airoute prompts for sources and sizes; --full for text.", style="dim"
+    ))
     for finding in [
         item
         for item in grouped_findings(scan)
@@ -295,6 +300,46 @@ def trace(
             )
             console.print(Text(finding.description))
             console.print(Text("Change: " + finding.recommendation, style="green"))
+    except (OSError, ValueError) as error:
+        fail(str(error))
+
+
+@app.command()
+def prompts(
+    path: PathOption = Path("."),
+    state_dir: StateOption = None,
+    scope: Annotated[str, typer.Option(help="production, test, development, or all")] = "production",
+    route: Annotated[str | None, typer.Option(help="Restrict to evidenced construction paths")] = None,
+    full: Annotated[bool, typer.Option(help="Show full retained source text")] = False,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+):
+    """Inspect source prompt components, including declarations with unconfirmed usage."""
+    try:
+        if scope not in {"production", "test", "development", "all"}:
+            raise ValueError("Scope must be production, test, development, or all.")
+        scan = _scan(path, state_dir=state_dir)
+        selected = resolve_route(scan, route) if route else None
+        components = [c for c in scan.prompt_components if (scope == "all" or c.scope == scope)
+                      and (selected is None or any(selected.id in u.route_ids for u in c.uses))]
+        if json_output:
+            typer.echo(json.dumps([c.model_dump() for c in components], ensure_ascii=False, indent=2))
+        elif full:
+            from airoute._prompt_components import component_text
+
+            console.print(Text(component_text(components)))
+        else:
+            console.print(Text("Source components · retained characters, not tokens. "
+                               "Variants, fragments and schemas overlap; do not sum."))
+            table = Table("Chars", "Kind / role", "Text", "Source", "Construction paths")
+            for c in components:
+                paths = {rid for use in c.uses for rid in use.route_ids}
+                size = str(c.char_count) + (f" ({c.literal_char_count} literal)" if c.extraction == "source_scaffold" else "")
+                table.add_row(size, c.kind + " / " + (c.role or "tool/template"),
+                              Text(" ".join(c.template.split())[:90]),
+                              Text(f"{c.source.file}:{c.source.line}"),
+                              str(len(paths)) if paths else "usage unconfirmed")
+            console.print(table)
+            console.print(Text("Construction paths do not prove payload membership. Use --full for text and conditions."))
     except (OSError, ValueError) as error:
         fail(str(error))
 

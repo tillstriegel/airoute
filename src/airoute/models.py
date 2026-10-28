@@ -50,6 +50,32 @@ class PromptPart(Record):
     is_static: bool = False
 
 
+class PromptUse(Record):
+    source: SourceRef
+    conditions: list[str] = Field(default_factory=list)
+    operation: str = "source declaration; usage unconfirmed"
+    route_ids: list[str] = Field(default_factory=list)
+
+
+class PromptComponent(Record):
+    id: str
+    kind: Literal[
+        "instruction", "message", "instruction_template", "prompt_template", "context_template",
+        "tool_schema", "tool_description", "parameter_description", "source_fragment",
+    ]
+    role: str = ""
+    template: str
+    source: SourceRef
+    is_static: bool = False
+    variables: list[str] = Field(default_factory=list)
+    char_count: int = 0
+    literal_char_count: int | None = None
+    extraction: Literal["value", "source_scaffold"] = "value"
+    scope: Literal["production", "test", "development"] = "production"
+    composition: str = ""
+    uses: list[PromptUse] = Field(default_factory=list)
+
+
 class InputOption(Record):
     value: Any
     input_value: Any = None
@@ -112,7 +138,7 @@ class Route(Record):
 
 
 class ScanResult(Record):
-    schema_version: int = 2
+    schema_version: int = 5
     project_root: str
     scanned_at: str = Field(default_factory=now_iso)
     files_scanned: int = 0
@@ -120,6 +146,7 @@ class ScanResult(Record):
     files_skipped: int = 0
     language_counts: dict[str, int] = Field(default_factory=dict)
     routes: list[Route] = Field(default_factory=list)
+    prompt_components: list[PromptComponent] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     coverage: dict[str, Any] = Field(default_factory=dict)
     fingerprint: str = ""

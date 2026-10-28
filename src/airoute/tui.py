@@ -1227,6 +1227,11 @@ class AirouteApp(App[None]):
                         with VerticalScroll():
                             yield Static("", id="source-content")
                     with TabPane("Prompts", id="prompts"):
+                        yield Select(
+                            [("Selected route construction + payload", "route"),
+                             ("Source catalog (selected scope)", "catalog")],
+                            value="route", allow_blank=False, id="prompt-view",
+                        )
                         yield TextArea(
                             "", id="prompt-content", read_only=True, show_line_numbers=False
                         )
@@ -1362,6 +1367,7 @@ class AirouteApp(App[None]):
         message = f"LOCAL · {scan.files_scanned} files scanned · {scan.files_cached} cached · {len(scan.warnings)} scan notes [n]"
         self.set_status(message)
         if not scan.routes:
+            self.show_prompts()
             self.query_one("#route-heading", Static).update("No supported AI call patterns found.")
             self.query_one("#overview-content", Static).update(
                 Group(
@@ -1457,7 +1463,7 @@ class AirouteApp(App[None]):
             )
             for content_id in ("trace-content", "source-content", "findings-content"):
                 self.query_one("#" + content_id, Static).update("")
-            self.query_one("#prompt-content", TextArea).load_text("")
+            self.show_prompts()
             self.query_one("#inputs-content", TextArea).load_text("")
             self.query_one("#gaps-content", TextArea).load_text("")
 
@@ -1468,6 +1474,7 @@ class AirouteApp(App[None]):
     @on(Select.Changed, "#route-scope")
     def filter_scope(self, event: Select.Changed) -> None:
         self.populate_routes(self.query_one("#route-search", Input).value)
+        self.show_prompts()
 
     @on(DataTable.RowHighlighted, "#route-table")
     def highlight_route(self, event: DataTable.RowHighlighted) -> None:
@@ -1509,27 +1516,7 @@ class AirouteApp(App[None]):
         )
         self.query_one("#source-selector", Select).set_options(source_options)
         self.show_source(route.entrypoint)
-        prompts: list[str] = []
-        for call in route.calls:
-            prompts.append(
-                f"{call.kind.upper()} · {call.id}\nModel: {call.model or 'unresolved'}\n"
-            )
-            if call.prompts:
-                for part in call.prompts:
-                    prompts.extend(
-                        [
-                            f"[{part.role.upper()}] {'static' if part.is_static else 'variable context'}",
-                            part.template,
-                            "",
-                        ]
-                    )
-            elif call.request:
-                prompts.extend([json.dumps(call.request, indent=2, ensure_ascii=False), ""])
-            else:
-                prompts.extend(
-                    ["Request body is unresolved. Inspect the source and supply a fixture.", ""]
-                )
-        self.query_one("#prompt-content", TextArea).load_text("\n".join(prompts))
+        self.show_prompts()
         self.query_one("#findings-content", Static).update(build_findings(route))
         options = [
             (f"{index}. {call.kind} · {Path(call.source.file).name}:{call.source.line}", call.id)
@@ -1538,6 +1525,7 @@ class AirouteApp(App[None]):
         self.query_one("#input-call", Select).set_options(options or [("No calls", "none")])
         self.query_one("#input-call", Select).value = route.calls[0].id if route.calls else "none"
         self.show_inputs(route.calls[0].id if route.calls else "none")
+
         gaps = list(
             dict.fromkeys(
                 route.unresolved
@@ -1550,6 +1538,35 @@ class AirouteApp(App[None]):
             if gaps
             else "No recorded analysis gaps. Static analysis does not prove runtime behavior."
         )
+
+    @on(Select.Changed, "#prompt-view")
+    def change_prompt_view(self, event: Select.Changed) -> None:
+        self.show_prompts()
+
+    def show_prompts(self) -> None:
+        if self.scan is None:
+            return
+        from airoute._prompt_components import component_text
+
+        scope = self.query_one("#route-scope", Select).value
+        components = [c for c in self.scan.prompt_components if scope == "all" or c.scope == scope]
+        catalog = self.query_one("#prompt-view", Select).value == "catalog" or not self.scan.routes
+        route = self.selected_route
+        if not catalog and route is None:
+            self.query_one("#prompt-content", TextArea).load_text("")
+            return
+        text = component_text(components, None if catalog else route.id if route else "")
+        if not catalog and route:
+            text += "\n\nRECONSTRUCTED PAYLOAD PROMPTS (separate from source components)\n"
+            for call in route.calls:
+                text += f"\n{call.id} · {call.model or 'unresolved model'} · {call.resolution} / {call.reachability}\n"
+                for part in call.prompts:
+                    text += f"[{part.role}] {len(part.template)} retained chars\n{part.template}\n"
+                if not call.prompts:
+                    text += json.dumps(call.request, ensure_ascii=False, indent=2) if call.request else "Request body is unresolved. Supply a fixture."
+                    text += "\n"
+            text += "\nUse Source catalog for declarations with unconfirmed usage."
+        self.query_one("#prompt-content", TextArea).load_text(text)
 
     def show_inputs(self, call_id: str) -> None:
         call = (

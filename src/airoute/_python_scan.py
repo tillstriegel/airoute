@@ -10,6 +10,7 @@ from typing import Any
 
 from airoute._source import is_dynamic, placeholder, redact, sink_kind, stable_id
 from airoute._values import TAG, operation, reduce_value, request_mapping, sourced
+from airoute._prompt_components import PromptCollector
 
 MAX_LITERAL = 200_000
 
@@ -17,6 +18,7 @@ MAX_LITERAL = 200_000
 def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
     relative = path.relative_to(root).as_posix()
     tree = ast.parse(source, filename=relative)
+    prompts = PromptCollector(relative, tree)
     imports: dict[str, str] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Import):
@@ -224,6 +226,7 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                 dependencies[candidate.relative_to(root).as_posix()] = hashlib.sha256(
                     data
                 ).hexdigest()
+                prompts.assets[id(node)] = candidate.relative_to(root).as_posix()
                 text = data.decode("utf-8")
                 value = redact(json.loads(text) if self.text(node.func) == "json.load" else text)
                 return (
@@ -304,6 +307,7 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                     else:
                         key_value = self.expr(key)
                         values[str(key_value)] = self.expr(value)
+                prompts.mapping(node, values, self.symbol, self.conditions)
                 return redact(values)
             if isinstance(node, ast.JoinedStr):
                 pieces = []
@@ -486,6 +490,7 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                     return asset
                 callee = self.text(node.func)
                 args = [self.expr(a) for a in node.args]
+                prompts.call(node, args, self.symbol, self.conditions)
                 kwargs: dict[str, Any] = {}
                 for keyword in node.keywords:
                     value = self.expr(keyword.value)
@@ -652,6 +657,8 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                 if "generate_content" in callee.lower() and args and "contents" not in request:
                     request["contents"] = args[0]
                 kind = sink_kind(callee, request, url)
+                if kind:
+                    prompts.request(node, request, self.symbol, self.conditions)
                 event_id = stable_id(
                     relative, self.symbol, node.lineno, node.col_offset, prefix="event"
                 )
@@ -717,13 +724,26 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
             for statement in statements:
                 if isinstance(statement, ast.Assign):
                     value = self.expr(statement.value)
+                    if isinstance(value, str):
+                        prompts.binding_text[id(statement.value)] = value
                     for target in statement.targets:
                         self.bind(target, value)
+                        if isinstance(target, ast.Name):
+                            prompts.named(
+                                statement.value, value, target.id, self.symbol, self.conditions
+                            )
                         candidate = self.literal_path(statement.value)
                         if isinstance(target, ast.Name) and candidate is not None:
                             self.paths[target.id] = candidate
                 elif isinstance(statement, ast.AnnAssign):
-                    self.bind(statement.target, self.expr(statement.value))
+                    value = self.expr(statement.value)
+                    if isinstance(value, str):
+                        prompts.binding_text[id(statement.value)] = value
+                    self.bind(statement.target, value)
+                    if isinstance(statement.target, ast.Name) and statement.value is not None:
+                        prompts.named(
+                            statement.value, value, statement.target.id, self.symbol, self.conditions
+                        )
                 elif isinstance(statement, ast.AugAssign):
                     if isinstance(statement.target, ast.Name):
                         old, new = self.env.get(statement.target.id), self.expr(statement.value)
@@ -737,7 +757,13 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                 elif isinstance(statement, ast.Expr):
                     self.expr(statement.value)
                 elif isinstance(statement, ast.Return):
-                    self.returns.append(self.expr(statement.value))
+                    value = self.expr(statement.value)
+                    self.returns.append(value)
+                    if statement.value is not None:
+                        prompts.named(
+                            statement.value, value, self.symbol, self.symbol, self.conditions,
+                            returned=True,
+                        )
                     self.return_conditions.append(" and ".join(self.conditions) or "return path")
                 elif isinstance(statement, ast.If):
                     prior = dict(self.env)
@@ -989,11 +1015,19 @@ def parse_python(path: Path, root: Path, source: str) -> dict[str, Any]:
                 "decorators": [],
             }
         )
+    prompts.finish()
     return {
         "language": "python",
+        "prompt_components": list(prompts.components.values()),
+        "prompt_component_bound": prompts.bounded,
         "functions": functions,
         "imports": imports,
         "globals": globals_,
+        "global_name_initializers": {
+            name: values[0].id
+            for (owner, name), values in prompts.definitions.items()
+            if owner == "<module>" and len(values) == 1 and isinstance(values[0], ast.Name)
+        },
         "global_lines": {
             target.id: node.lineno
             for node in tree.body

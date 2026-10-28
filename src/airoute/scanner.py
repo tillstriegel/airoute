@@ -40,7 +40,7 @@ from airoute._values import (
     sourced,
 )
 
-CACHE_VERSION = 15
+CACHE_VERSION = 19
 MAX_ROUTE_EXPANSIONS = 512
 MAX_ROUTE_CALLS = 256
 
@@ -547,11 +547,23 @@ def _build_routes(
     demanded: dict[str, set[str]] = {}
 
     def references(value: Any) -> set[str]:
-        return {
-            token.split(".")[1]
-            for token in TOKEN.findall(json.dumps(value, ensure_ascii=False))
-            if token.startswith("steps.")
-        }
+        # Only strings contain references. Unused numeric data need not be JSON-encodable.
+        found = set()
+        pending = [value]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, str):
+                found.update(
+                    token.split(".")[1]
+                    for token in TOKEN.findall(item)
+                    if token.startswith("steps.")
+                )
+            elif isinstance(item, dict):
+                pending.extend(item.keys())
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+        return found
 
     for key, function in functions.items():
         events = {event["id"]: event for event in function["calls"]}
@@ -1243,7 +1255,7 @@ def scan_project(
                 )
             )
             os.replace(temp, cache_path)
-        except OSError:
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             warnings.append("Analysis cache could not be written; results are still available.")
     parsed_at = perf_counter()
     from airoute._config import ConfigSummaries
@@ -1252,6 +1264,13 @@ def scan_project(
         root, python_sources, {file: data.get("dependencies", {}) for file, data in parsed.items()}
     )
     routes = _build_routes(parsed, on_progress, config_summaries=summaries)
+    from airoute._prompt_components import build_components
+
+    components = build_components(parsed, routes)
+    warnings.extend(
+        f"Prompt component bound reached in {file}; source inventory is partial."
+        for file, data in parsed.items() if data.get("prompt_component_bound")
+    )
     warnings.extend(dict.fromkeys(summaries.warnings))
     unknowns = sum(len(route.unresolved) for route in routes)
     return ScanResult(
@@ -1261,6 +1280,7 @@ def scan_project(
         files_skipped=skipped,
         language_counts=language_counts,
         routes=routes,
+        prompt_components=components,
         warnings=warnings,
         coverage={
             "timing_seconds": {

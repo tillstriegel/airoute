@@ -60,6 +60,8 @@ Use the route ID shown by `scan` when a name is ambiguous. `plan` saves JSON und
 airoute scan . --json
 airoute scan . --fail-on high       # CI exit 3 for high-severity findings
 airoute trace ROUTE_ID --json
+airoute prompts --path ./my-app          # Source components, sizes and usage evidence
+airoute prompts --path ./my-app --full   # Full source text and conditions
 airoute plan ROUTE_ID --output recipe.json
 airoute test recipe.json --json
 airoute history --json
@@ -74,6 +76,12 @@ Test execution returns exit 2 for a blocked, interrupted, or incomplete run, and
 Python AST and Tree-sitter parsers find explicit SDK/HTTP request patterns, trace supported local wrappers and imports, resolve constants and arguments, and link earlier AI outputs to later calls. Source files are parsed, never executed.
 
 Rules cover unstable prompt prefixes, duplicated instructions, large or growing context, model/task-fit hypotheses, excessive reasoning, missing output bounds, loop amplification, repeated full-text generation, and image size/count settings. Every finding carries a source, recommendation, confidence, and evidence type. RAG recommendations remain conditional because some tasks require the complete source.
+
+The Prompts tab, `prompts` command, and HTML/Markdown reports also show a source component catalog. The Python frontend retains system/developer instructions, named instruction templates, history insertions, tool descriptions and compact serialized tool schemas, including nested parameter descriptions. Supported aliases, imported constants, helper returns, conditional alternatives, and referenced text/Markdown/JSON assets retain definition or asset sources. Each record shows exact retained characters, placeholders, and available construction conditions. Static means the retained source text is fixed; it does not prove runtime inclusion.
+
+When symbolic construction loses text, a bounded source-only pass can retain f-string, concatenation and `.format` scaffolding, referenced helper fragments, conditional prefixes and tool-result guidance. These records are labelled `source_scaffold`; their known literal character count excludes inserted runtime holes. Retained template length includes the hole markers and is not a rendered payload size. Runtime skill bodies, tool results and history remain unknown. Roles are retained where message construction supplies evidence; unlinked helpers can keep an unknown role.
+
+The catalog remains available when a route payload is unresolved. Use the Prompts view selector for the selected route or the source catalog, and `prompts --scope all` for all source scopes. `prompts --route ROUTE_ID` restricts the list to explicit construction-function paths in the route graph. These paths show source reachability, not confirmed payload membership or measured call usage. Unlinked declarations are labelled usage unconfirmed. Fragments, alternative branches and whole schemas overlap, so their sizes must not be summed as simultaneous overhead. These records never feed recipes or choose replay values. Existing reconstructed payload prompts remain separate. Character counts are not provider token counts or cost estimates.
 
 The scanner honors `.gitignore` and excludes dependencies, build outputs, state, secret files, and symlinks. Reports disclose discovery coverage and unresolved paths. Content hashes make repeat scans incremental.
 
