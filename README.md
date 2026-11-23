@@ -85,6 +85,23 @@ The catalog remains available when a route payload is unresolved. Use the Prompt
 
 The scanner honors `.gitignore` and excludes dependencies, build outputs, state, secret files, and symlinks. Reports disclose discovery coverage and unresolved paths. Content hashes make repeat scans incremental.
 
+## Optional AI-assisted discovery
+
+Use `discover` to look for potential AI calls and custom wrappers in explicitly selected source files. The default preview works offline and lists relative paths, line ranges, and sanitized UTF-8 byte counts without printing source. Review the files before opting in.
+
+```bash
+airoute discover ./my-app --file src/answer.py --file src/model-wrapper.ts
+
+airoute discover ./my-app --file src/answer.py --file src/model-wrapper.ts \
+  --execute --model openai/gpt-4.1-mini --budget 0.10 --json
+```
+
+Execution requires `OPENROUTER_API_KEY` and an exact OpenRouter catalog ID compatible with JSON output. It shares the selected sanitized source with OpenRouter and one inspected provider in a single tool-free request. The budget is a local USD reservation limit. The provider controls actual billing, and the command shows the provider-reported cost when available. Credential redaction is best-effort and does not scan for PII. Select only source you are allowed to share.
+
+Discovery covers only the selected files, up to eight `.py`, `.js`, `.jsx`, `.ts`, or `.tsx` files and 32 KiB of UTF-8 source in total, both before and after sanitization. It rejects selections over the limit and excludes ignored, hidden, configuration, and credential paths. Use actual on-disk paths without symlinks. Discovery requires no-follow directory access on macOS or Linux.
+
+All candidates are **unverified hypotheses** that refer to lines in the shared snapshot. Results go to stdout as text or JSON and stay out of audit state, reports, and recipes. The deterministic audit workflow remains offline.
+
 ## Live OpenRouter experiments
 
 Set `OPENROUTER_API_KEY` in your shell or secret manager. The application reads it without writing it to recipes or reports.

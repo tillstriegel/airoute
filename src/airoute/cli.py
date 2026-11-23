@@ -345,6 +345,48 @@ def prompts(
 
 
 @app.command()
+def discover(
+    path: Annotated[Path, typer.Argument(help="Project directory.")],
+    files: Annotated[list[str], typer.Option("--file", help="Relative source file. Repeat to add files.")],
+    execute: Annotated[bool, typer.Option(help="Send the selected sanitized source to OpenRouter.")] = False,
+    budget: Annotated[str | None, typer.Option(help="USD local reservation limit for execution.")] = None,
+    model: Annotated[str | None, typer.Option(help="Exact OpenRouter model catalog ID for execution.")] = None,
+    json_output: Annotated[bool, typer.Option("--json")] = False,
+):
+    """Preview source for optional OpenRouter-assisted discovery of potential AI calls."""
+    from airoute.discovery import DiscoveryError, discover_source, execution_inputs, select_source
+
+    try:
+        inputs = execution_inputs(model, budget) if execute else None
+        selected = select_source(path, files)
+        result = {"status": "preview", "files": [file.coverage() for file in selected]}
+        if inputs is not None:
+            result.update(asyncio.run(discover_source(selected, *inputs)), status="completed")
+    except DiscoveryError as error:
+        typer.echo(f"airoute · {error}", err=True)
+        raise typer.Exit(2) from None
+
+    if json_output:
+        typer.echo(json.dumps(result, indent=2))
+        return
+    if execute:
+        typer.echo(f"Discovery with {result['model']}")
+    else:
+        typer.echo("Discovery preview. No source sent.")
+    for file in result["files"]:
+        scope = f"lines 1–{file['line_end']}" if file["line_end"] else "no lines"
+        typer.echo(f"  {file['file']} · {scope} · {file['source_bytes']} UTF-8 source bytes")
+    if execute:
+        typer.echo(f"Local reservation {result['reservation_usd']} USD")
+        if "provider_reported_cost_usd" in result:
+            typer.echo(f"Provider-reported cost {result['provider_reported_cost_usd']} USD")
+        hypotheses = result["hypotheses"]
+        typer.echo(f"{len(hypotheses)} unverified hypotheses")
+        for item in hypotheses:
+            typer.echo(f"  {item['file']}:{item['line']} · Unverified · {item['reason']}")
+
+
+@app.command()
 def plan(
     route: str,
     path: PathOption = Path("."),

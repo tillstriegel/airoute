@@ -84,10 +84,37 @@ IGNORE_DIRS = {
 MAX_SOURCE_SIZE = 1_048_576
 
 
+def _excluded_source_dir(name: str) -> bool:
+    return name in IGNORE_DIRS or name.startswith(".env")
+
+
+def _excluded_source_file(name: str) -> bool:
+    return (
+        name.startswith(".env")
+        or name in {"secrets.py", "credentials.py"}
+        or name.endswith((".min.js", ".d.ts"))
+    )
+
+
+def _gitignored(
+    candidate: Path, ignore_specs: list[tuple[Path, pathspec.GitIgnoreSpec]], *, directory=False
+) -> bool:
+    matched = False
+    for base, spec in ignore_specs:
+        try:
+            local = candidate.relative_to(base).as_posix() + ("/" if directory else "")
+        except ValueError:
+            continue
+        result = spec.check_file(local)
+        if result.include is not None:
+            matched = bool(result.include)
+    return matched
+
+
 def _source_files(root: Path) -> tuple[list[Path], int]:
     files: list[Path] = []
     skipped = 0
-    ignore_specs: list[tuple[Path, Any]] = []
+    ignore_specs: list[tuple[Path, pathspec.GitIgnoreSpec]] = []
     for directory, dirs, names in os.walk(root, followlinks=False):
         folder = Path(directory)
         ignore_file = folder / ".gitignore"
@@ -104,26 +131,13 @@ def _source_files(root: Path) -> tuple[list[Path], int]:
             except OSError:
                 pass
 
-        def ignored(candidate: Path, directory_: bool = False) -> bool:
-            matched = False
-            for base, spec in ignore_specs:
-                try:
-                    local = candidate.relative_to(base).as_posix() + ("/" if directory_ else "")
-                except ValueError:
-                    continue
-                result = spec.check_file(local)
-                if result.include is not None:
-                    matched = bool(result.include)
-            return matched
-
         kept = []
         for name in sorted(dirs):
             candidate = folder / name
             if (
-                name in IGNORE_DIRS
-                or name.startswith(".env")
+                _excluded_source_dir(name)
                 or candidate.is_symlink()
-                or ignored(candidate, True)
+                or _gitignored(candidate, ignore_specs, directory=True)
             ):
                 skipped += 1
             else:
@@ -135,11 +149,8 @@ def _source_files(root: Path) -> tuple[list[Path], int]:
                 continue
             if (
                 candidate.is_symlink()
-                or name.startswith(".env")
-                or name in {"secrets.py", "credentials.py"}
-                or ignored(candidate)
-                or name.endswith(".min.js")
-                or name.endswith(".d.ts")
+                or _excluded_source_file(name)
+                or _gitignored(candidate, ignore_specs)
             ):
                 skipped += 1
                 continue
