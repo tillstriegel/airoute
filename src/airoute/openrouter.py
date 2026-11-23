@@ -69,6 +69,7 @@ class PreparedRequest:
     input_token_bound: int
     pricing: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    reservation_usd: Decimal | None = field(default=None, repr=False, compare=False)
 
 
 def _decimal(value: Any) -> Decimal:
@@ -411,7 +412,9 @@ class OpenRouterClient:
         warnings.append(
             "Cost reservation is conservative local accounting, not a provider-enforced billing ceiling."
         )
-        return PreparedRequest(target, payload, float(upper), bound, pricing, warnings)
+        return PreparedRequest(
+            target, payload, float(upper), bound, pricing, warnings, reservation_usd=upper
+        )
 
     async def send(self, prepared: PreparedRequest) -> Response:
         if not self.api_key:
