@@ -1,6 +1,6 @@
-# Release validation
+# Historical validation: airoute 0.1.0
 
-Date: 27 October 2026.
+These results describe the original 0.1.0 build tested on 27 October 2026, not the current `main` branch. To check your checkout, run the commands under [Reproduce](#reproduce).
 
 ## Environment
 

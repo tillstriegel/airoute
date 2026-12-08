@@ -27,8 +27,6 @@ python -m pip install .
 
 On Windows, activate with `.venv\Scripts\activate`. Textual supports macOS, Linux, and Windows terminals; this release was exercised on Linux with Python 3.12.
 
-The release bundle includes a universal wheel: `pipx install dist/airoute_auditor-0.1.0-py3-none-any.whl`.
-
 ## Start here
 
 ```bash

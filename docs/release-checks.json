@@ -1,5 +1,6 @@
 {
   "release": "0.1.0",
+  "scope": "Historical results for the original 0.1.0 build, not the current main branch.",
   "date": "2026-10-27",
   "platform_exercised": "Linux / CPython 3.12.14",
   "source_tree_sha256": "4a2722288734adc961b27c6bb21e6cdc54d8d419d80dcc93fc2498ddab95a81e",
